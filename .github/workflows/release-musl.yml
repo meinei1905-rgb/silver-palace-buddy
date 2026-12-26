@@ -1,0 +1,83 @@
+# .github/workflows/release-musl.yml
+# Auto-build static Linux x86_64-unknown-linux-musl binary on every push to main,
+# publish to GitHub Release `latest`, and optionally restart Wispbyte automatically.
+
+name: Build & Release Static Linux Binary
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "README.md"
+      - "docs/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-musl-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable + musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+          components: clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test -- --nocapture
+
+      - name: Run clippy (-D warnings on musl target)
+        run: cargo clippy --target x86_64-unknown-linux-musl --all-targets -- -D warnings
+
+      - name: Build static Linux musl release binary
+        run: cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Package binary & SHA-256 checksum
+        run: |
+          mkdir -p release_out
+          cp target/x86_64-unknown-linux-musl/release/silver-palace-buddy release_out/silver-palace-buddy
+          chmod +x release_out/silver-palace-buddy
+          (cd release_out && sha256sum silver-palace-buddy > SHA256SUMS.txt)
+          ls -lh release_out/
+          cat release_out/SHA256SUMS.txt
+
+      - name: Publish to GitHub Release (rolling tag `latest`)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          NOTES="Automated static Linux musl build from commit \`${SHORT_SHA}\` (${GITHUB_RUN_NUMBER})."
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest release_out/silver-palace-buddy release_out/SHA256SUMS.txt --clobber
+            gh release edit latest --title "Silver Palace Buddy (Latest · ${SHORT_SHA})" --notes "${NOTES}"
+          else
+            gh release create latest release_out/silver-palace-buddy release_out/SHA256SUMS.txt \
+              --title "Silver Palace Buddy (Latest · ${SHORT_SHA})" \
+              --notes "${NOTES}" \
+              --latest
+          fi
+
+      - name: Optional — Trigger Wispbyte Restart (if secrets configured)
+        if: ${{ secrets.WISPBYTE_API_KEY != '' && secrets.WISPBYTE_SERVER_ID != '' }}
+        env:
+          WISPBYTE_API_KEY: ${{ secrets.WISPBYTE_API_KEY }}
+          WISPBYTE_SERVER_ID: ${{ secrets.WISPBYTE_SERVER_ID }}
+        run: |
+          curl -fsSL -X POST \
+            "https://wispbyte.com/api/client/servers/${WISPBYTE_SERVER_ID}/power" \
+            -H "Authorization: Bearer ${WISPBYTE_API_KEY}" \
+            -H "Content-Type: application/json" \
+            -H "Accept: Application/vnd.pterodactyl.v1+json" \
+            -d '{"signal":"restart"}'
