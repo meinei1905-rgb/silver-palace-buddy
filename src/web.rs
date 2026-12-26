@@ -395,6 +395,14 @@ async fn validate_active_connect_session(
                 .to_string(),
         ));
     }
+    if !state.bot.settings.is_admin(session.discord_user_id)
+        && state.bot.store.is_user_blocked(session.discord_user_id).await
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Access to this bot has been restricted by an administrator.".to_string(),
+        ));
+    }
     Ok(session)
 }
 
@@ -499,6 +507,14 @@ async fn connect_page_handler(
             render_error_html(ErrorKind::Expired, None, session.locale, 410),
         );
     }
+    if !state.bot.settings.is_admin(session.discord_user_id)
+        && state.bot.store.is_user_blocked(session.discord_user_id).await
+    {
+        return html_response_with_security(
+            StatusCode::FORBIDDEN,
+            render_error_html(ErrorKind::Invalid, None, session.locale, 403),
+        );
+    }
 
     let body = render_connect_html(
         &session,
@@ -520,6 +536,12 @@ async fn connect_status_handler(
         None => "invalid",
         Some(sess) if sess.is_consumed() => "connected",
         Some(sess) if sess.is_expired() => "expired",
+        Some(sess)
+            if !state.bot.settings.is_admin(sess.discord_user_id)
+                && state.bot.store.is_user_blocked(sess.discord_user_id).await =>
+        {
+            "invalid"
+        }
         Some(_) => "pending",
     };
     (StatusCode::OK, Json(json!({ "status": status })))

@@ -1,6 +1,8 @@
 // src/embeds.rs
 // Rust 2021 | HoyoBuddy-exact /accounts panel & DM embed builders (VI/EN) | Silver Palace Buddy
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
@@ -937,12 +939,160 @@ pub fn build_keepalive_reminder_embed(url: &str, days: u64, locale: Locale) -> (
     (embed, components)
 }
 
+pub const ADMIN_USERS_PAGE_SIZE: usize = 10;
+
+/// Admin-only paginated user & account overview embed. Never includes auth tokens or passwords.
+pub fn build_admin_users_embed_and_components(
+    accounts: &[GameAccount],
+    blocked_users: &[u64],
+    page: usize,
+    locale: Locale,
+) -> (Value, Value) {
+    let unique_users: HashSet<u64> = accounts.iter().map(|a| a.discord_user_id).collect();
+    let total_accounts = accounts.len();
+    let valid_accounts = accounts.iter().filter(|a| a.is_valid).count();
+    let expired_accounts = total_accounts.saturating_sub(valid_accounts);
+    let auto_on = accounts.iter().filter(|a| a.auto_redeem_enabled).count();
+    let blocked_count = blocked_users.len();
+
+    let total_pages = total_accounts.div_ceil(ADMIN_USERS_PAGE_SIZE).max(1);
+    let current_page = page.clamp(1, total_pages);
+    let start = (current_page - 1) * ADMIN_USERS_PAGE_SIZE;
+    let end = (start + ADMIN_USERS_PAGE_SIZE).min(total_accounts);
+
+    let description = if accounts.is_empty() {
+        match locale {
+            Locale::En => "No users have linked an account yet.".to_string(),
+            Locale::Vi => "Chưa có người dùng nào liên kết tài khoản.".to_string(),
+        }
+    } else {
+        let mut lines = Vec::with_capacity(end - start);
+        for (offset, acc) in accounts[start..end].iter().enumerate() {
+            let idx = start + offset + 1;
+            let star = if acc.is_default { "★ " } else { "" };
+            let validity = if acc.is_valid { "✅" } else { "🔒" };
+            let auto_label = if acc.auto_redeem_enabled {
+                "Auto ON"
+            } else {
+                "Auto OFF"
+            };
+            let last_ts = match acc.last_auto_redeem_at {
+                Some(ts) => format!("<t:{}:R>", ts.timestamp()),
+                None => "—".to_string(),
+            };
+            lines.push(format!(
+                "`#{idx}` <@{}> (`{}`)\n{star}**{}** (`{}`) • `{}` • {validity} • {auto_label} • {last_ts}",
+                acc.discord_user_id,
+                acc.discord_user_id,
+                acc.nickname,
+                acc.uid,
+                acc.server
+            ));
+        }
+        let joined = lines.join("\n\n");
+        if joined.len() > 3900 {
+            format!("{}...", truncate_utf8(&joined, 3897))
+        } else {
+            joined
+        }
+    };
+
+    let (title, f_users, f_users_val, f_status, f_status_val, f_blocked, f_blocked_list, footer, lbl_prev, lbl_refresh, lbl_next) =
+        match locale {
+            Locale::En => (
+                "🛡️ Admin — Linked Users & Accounts",
+                "Users / Accounts",
+                format!("`{}` users • `{}` accs", unique_users.len(), total_accounts),
+                "Session Status",
+                format!("✅ `{valid_accounts}` • 🔒 `{expired_accounts}` • Auto ON: `{auto_on}`"),
+                "Blocked",
+                "Blocked Users (up to 10)",
+                format!("Page {current_page}/{total_pages} • Tokens & passwords are never displayed"),
+                "◀ Prev",
+                "↻ Refresh",
+                "Next ▶",
+            ),
+            Locale::Vi => (
+                "🛡️ Admin — Danh sách người dùng & tài khoản",
+                "Người dùng / Tài khoản",
+                format!("`{}` người • `{}` acc", unique_users.len(), total_accounts),
+                "Trạng thái phiên",
+                format!("✅ `{valid_accounts}` • 🔒 `{expired_accounts}` • Auto ON: `{auto_on}`"),
+                "Đang chặn",
+                "Danh sách bị chặn (tối đa 10)",
+                format!("Trang {current_page}/{total_pages} • Không bao giờ hiển thị token hay mật khẩu"),
+                "◀ Trước",
+                "↻ Làm mới",
+                "Sau ▶",
+            ),
+        };
+
+    let mut fields = vec![
+        json!({ "name": f_users, "value": f_users_val, "inline": true }),
+        json!({ "name": f_status, "value": f_status_val, "inline": true }),
+        json!({ "name": f_blocked, "value": format!("`{blocked_count}`"), "inline": true }),
+    ];
+    if !blocked_users.is_empty() {
+        let shown: Vec<String> = blocked_users
+            .iter()
+            .take(10)
+            .map(|id| format!("<@{id}> (`{id}`)"))
+            .collect();
+        let mut val = shown.join(", ");
+        if blocked_users.len() > 10 {
+            val.push_str(&format!(" (+{})", blocked_users.len() - 10));
+        }
+        fields.push(json!({ "name": f_blocked_list, "value": val, "inline": false }));
+    }
+
+    let embed = json!({
+        "title": title,
+        "description": description,
+        "color": COLOR_ACCOUNTS_PANEL,
+        "fields": fields,
+        "footer": { "text": footer },
+        "timestamp": Utc::now().to_rfc3339(),
+    });
+
+    let prev_page = current_page.saturating_sub(1).max(1);
+    let next_page = (current_page + 1).min(total_pages);
+    let components = json!([{
+        "type": 1,
+        "components": [
+            {
+                "type": 2,
+                "style": 2,
+                "label": lbl_prev,
+                "custom_id": format!("sp_admin:users:prev:{prev_page}"),
+                "disabled": current_page <= 1
+            },
+            {
+                "type": 2,
+                "style": 1,
+                "label": lbl_refresh,
+                "custom_id": format!("sp_admin:users:refresh:{current_page}"),
+                "disabled": false
+            },
+            {
+                "type": 2,
+                "style": 2,
+                "label": lbl_next,
+                "custom_id": format!("sp_admin:users:next:{next_page}"),
+                "disabled": current_page >= total_pages
+            }
+        ]
+    }]);
+
+    (embed, components)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        build_accounts_panel, build_code_check_report_embed, build_redemption_results_embed,
-        build_sources_embed, truncate_utf8, COLOR_ACCOUNTS_PANEL, COLOR_AUTH_ERROR,
-        COLOR_REDEEM_RESULTS, COLOR_REMINDER,
+        build_accounts_panel, build_admin_users_embed_and_components,
+        build_code_check_report_embed, build_redemption_results_embed, build_sources_embed,
+        truncate_utf8, COLOR_ACCOUNTS_PANEL, COLOR_AUTH_ERROR, COLOR_REDEEM_RESULTS,
+        COLOR_REMINDER,
     };
     use crate::models::{
         CodeCheckAction, CodeCheckEntry, CodeCheckReport, GameAccount, Locale, RedeemResult,
@@ -1114,5 +1264,69 @@ mod tests {
             let cut = truncate_utf8(sample, max_b);
             assert!(cut.len() <= max_b);
         }
+    }
+
+    #[test]
+    fn admin_users_embed_paginates_and_never_exposes_tokens() {
+        // Empty state
+        let (empty_emb, empty_comps) = build_admin_users_embed_and_components(&[], &[], 1, Locale::Vi);
+        assert_eq!(empty_emb["title"], "🛡️ Admin — Danh sách người dùng & tài khoản");
+        assert!(empty_emb["footer"]["text"].as_str().unwrap().contains("Trang 1/1"));
+        let btns = empty_comps[0]["components"].as_array().unwrap();
+        assert_eq!(btns.len(), 3);
+        assert_eq!(btns[0]["disabled"], true);
+        assert_eq!(btns[1]["disabled"], false);
+        assert_eq!(btns[2]["disabled"], true);
+        assert_ne!(btns[0]["custom_id"], btns[1]["custom_id"]);
+        assert_ne!(btns[1]["custom_id"], btns[2]["custom_id"]);
+        assert_ne!(btns[0]["custom_id"], btns[2]["custom_id"]);
+
+        // 12 accounts across 5 users + 2 blocked users
+        let now = Utc::now();
+        let mut accs = Vec::new();
+        for i in 0..12usize {
+            let user_id = 1000 + (i % 5) as u64;
+            accs.push(GameAccount {
+                id: (i + 1) as u64,
+                discord_user_id: user_id,
+                uid: format!("100000{:03}", i + 1),
+                nickname: format!("Detective{}", i + 1),
+                server: "ASIA".to_string(),
+                avatar_url: None,
+                auth_token_encrypted: "SECRET_FERNET_TOKEN".to_string(),
+                is_default: i < 5,
+                auto_redeem_enabled: i % 2 == 0,
+                is_valid: i % 3 != 0,
+                last_auto_redeem_at: Some(now),
+                last_verified_at: Some(now),
+                created_at: now,
+                updated_at: now,
+            });
+        }
+        let blocked = vec![9001u64, 9002u64];
+
+        let (emb1, comps1) = build_admin_users_embed_and_components(&accs, &blocked, 1, Locale::En);
+        assert_eq!(emb1["title"], "🛡️ Admin — Linked Users & Accounts");
+        assert_eq!(emb1["fields"][0]["value"], "`5` users • `12` accs");
+        assert_eq!(emb1["fields"][2]["value"], "`2`");
+        assert!(emb1["fields"][3]["value"].as_str().unwrap().contains("<@9001>"));
+        let desc1 = emb1["description"].as_str().unwrap();
+        assert!(desc1.contains("`#1`"));
+        assert!(desc1.contains("`#10`"));
+        assert!(!desc1.contains("`#11`"));
+        assert!(!emb1.to_string().contains("SECRET_FERNET_TOKEN"));
+        assert_eq!(comps1[0]["components"][0]["disabled"], true);
+        assert_eq!(comps1[0]["components"][2]["disabled"], false);
+        assert_eq!(comps1[0]["components"][2]["custom_id"], "sp_admin:users:next:2");
+
+        let (emb2, comps2) = build_admin_users_embed_and_components(&accs, &blocked, 2, Locale::En);
+        let desc2 = emb2["description"].as_str().unwrap();
+        assert!(desc2.contains("`#11`"));
+        assert!(desc2.contains("`#12`"));
+        assert!(!desc2.contains("`#10`"));
+        assert!(emb2["footer"]["text"].as_str().unwrap().contains("Page 2/2"));
+        assert_eq!(comps2[0]["components"][0]["disabled"], false);
+        assert_eq!(comps2[0]["components"][2]["disabled"], true);
+        assert_eq!(comps2[0]["components"][0]["custom_id"], "sp_admin:users:prev:1");
     }
 }

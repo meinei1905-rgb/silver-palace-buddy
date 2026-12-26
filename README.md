@@ -1,6 +1,6 @@
 # Silver Palace Buddy (Pure Rust — Static Linux Binary)
 
-Ultra-lightweight (~4.5 MB binary, ~4 MB RAM) 24/7 passive Silver Palace gift-code watcher, HoyoBuddy-style Discord bot (`/accounts`, `/redeem`, `/codes check`, `/settings`), and Elementa Passport v3 (`hb-login`) web portal.
+Ultra-lightweight (~4.5 MB binary, ~4 MB RAM) 24/7 passive Silver Palace gift-code watcher, HoyoBuddy-style Discord bot (`/accounts`, `/redeem`, `/codes check`, `/settings`, `/admin`), and Elementa Passport v3 (`hb-login`) web portal.
 
 ## Features
 - **HoyoBuddy-Style Discord UI**: Interactive `/accounts` switcher, rename/delete/settings/verify buttons, exact `Code Redemption Results` DM embeds, VI/EN localization, and resilient Discord Gateway v10.

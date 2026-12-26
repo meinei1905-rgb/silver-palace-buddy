@@ -18,11 +18,11 @@ use crate::discord_api::DiscordRest;
 use crate::elementa::{extract_credentials_from_capture, ElementaClient};
 use crate::embeds::{
     build_account_connected_embed, build_accounts_embed, build_accounts_panel,
-    build_active_codes_embed, build_add_account_chooser, build_auth_error_embed,
-    build_code_check_report_embed, build_connect_portal_embed, build_history_embed,
-    build_keepalive_reminder_embed, build_link_buttons, build_new_codes_alert_embed,
-    build_redemption_results_embed, build_settings_embed_and_components, build_sources_embed,
-    build_status_embed,
+    build_active_codes_embed, build_add_account_chooser, build_admin_users_embed_and_components,
+    build_auth_error_embed, build_code_check_report_embed, build_connect_portal_embed,
+    build_history_embed, build_keepalive_reminder_embed, build_link_buttons,
+    build_new_codes_alert_embed, build_redemption_results_embed,
+    build_settings_embed_and_components, build_sources_embed, build_status_embed,
 };
 use crate::models::{
     normalize_gift_code, normalize_server, normalize_server_scope, CodeCheckAction,
@@ -196,6 +196,52 @@ pub fn slash_commands_definition() -> Value {
                     "options": [{ "type": 4, "name": "source_id", "description": "Source ID", "required": true }]
                 }
             ]
+        },
+        {
+            "name": "admin",
+            "description": "(Admin) Inspect linked users and add, remove, or block bot users",
+            "default_member_permissions": "8",
+            "options": [
+                {
+                    "type": 1,
+                    "name": "users",
+                    "description": "List all Discord users and linked Silver Palace accounts",
+                    "options": [
+                        { "type": 4, "name": "page", "description": "Page number (starts at 1)", "required": false, "min_value": 1 }
+                    ]
+                },
+                {
+                    "type": 1,
+                    "name": "add",
+                    "description": "Link an account directly for a user or generate a 15-min Connect link",
+                    "options": [
+                        { "type": 6, "name": "user", "description": "Target Discord user", "required": true },
+                        { "type": 3, "name": "token", "description": "Optional Auth JSON / Copy as fetch / Copy as cURL to link directly", "required": false },
+                        { "type": 3, "name": "uid", "description": "Optional in-game UID (auto-detected if roleId is in token)", "required": false },
+                        { "type": 3, "name": "nickname", "description": "Optional character nickname", "required": false },
+                        { "type": 3, "name": "server", "description": "ASIA / AMERICA / EUROPE (default ASIA)", "required": false },
+                        { "type": 5, "name": "send_dm", "description": "When token is omitted, also DM the 15-min Connect Portal link to the user", "required": false }
+                    ]
+                },
+                {
+                    "type": 1,
+                    "name": "remove",
+                    "description": "Remove one or all linked accounts for a user (optionally block them)",
+                    "options": [
+                        { "type": 6, "name": "user", "description": "Target Discord user", "required": true },
+                        { "type": 3, "name": "uid", "description": "Optional UID (leave empty to remove ALL accounts for this user)", "required": false },
+                        { "type": 5, "name": "block", "description": "Also block this user from re-linking until unblocked", "required": false }
+                    ]
+                },
+                {
+                    "type": 1,
+                    "name": "unblock",
+                    "description": "Remove a user from the bot block list",
+                    "options": [
+                        { "type": 6, "name": "user", "description": "Target Discord user", "required": true }
+                    ]
+                }
+            ]
         }
     ])
 }
@@ -306,6 +352,34 @@ fn interaction_user_id_and_name(payload: &Value) -> (u64, String) {
         .unwrap_or("User")
         .to_string();
     (uid, uname)
+}
+
+fn get_resolved_username(payload: &Value, target_user_id: u64) -> String {
+    let key = target_user_id.to_string();
+    if let Some(u) = payload
+        .get("data")
+        .and_then(|d| d.get("resolved"))
+        .and_then(|r| r.get("users"))
+        .and_then(|users| users.get(&key))
+    {
+        if let Some(gn) = u
+            .get("global_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return gn.to_string();
+        }
+        if let Some(un) = u
+            .get("username")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return un.to_string();
+        }
+    }
+    format!("user-{target_user_id}")
 }
 
 fn is_guild_admin(payload: &Value) -> bool {
@@ -497,7 +571,34 @@ impl BotEngine {
         count
     }
 
+    async fn is_blocked_non_admin(&self, user_id: u64) -> bool {
+        !self.settings.is_admin(user_id) && self.store.is_user_blocked(user_id).await
+    }
+
+    async fn reject_if_blocked(
+        &self,
+        id: &str,
+        token: &str,
+        user_id: u64,
+        locale: Locale,
+    ) -> bool {
+        if !self.is_blocked_non_admin(user_id).await {
+            return false;
+        }
+        let msg = match locale {
+            Locale::En => {
+                "⛔ Your Discord account has been restricted from using this bot by an admin."
+            }
+            Locale::Vi => "⛔ Tài khoản Discord của bạn đã bị admin giới hạn quyền dùng bot.",
+        };
+        let _ = self.discord.respond_ephemeral_text(id, token, msg).await;
+        true
+    }
+
     pub async fn handle_account_connected(&self, user_id: u64, account: GameAccount) {
+        if self.is_blocked_non_admin(user_id).await {
+            return;
+        }
         let user_settings = self.store.get_user_settings(user_id).await;
         let synced = self.sync_official_history(&account).await;
         let _ = self
@@ -1052,6 +1153,17 @@ impl BotEngine {
         account_uid: Option<&str>,
     ) -> Result<Vec<Value>, String> {
         let us = self.store.get_user_settings(user_id).await;
+        if self.is_blocked_non_admin(user_id).await {
+            return Err(match us.locale {
+                Locale::En => {
+                    "⛔ Your Discord account has been restricted from using this bot by an admin."
+                        .to_string()
+                }
+                Locale::Vi => {
+                    "⛔ Tài khoản Discord của bạn đã bị admin giới hạn quyền dùng bot.".to_string()
+                }
+            });
+        }
         let accounts = if let Some(uid) = account_uid {
             match self.store.get_account_by_uid(user_id, uid).await {
                 Some(a) => vec![a],
@@ -1192,6 +1304,9 @@ impl BotEngine {
 
                 match cmd {
                     "accounts" => {
+                        if self.reject_if_blocked(id, token, user_id, us.locale).await {
+                            return;
+                        }
                         let (tip, embed, comps) = self.render_accounts_panel_for_user(user_id).await;
                         let _ = self
                             .discord
@@ -1205,6 +1320,9 @@ impl BotEngine {
                             .await;
                     }
                     "account" => {
+                        if self.reject_if_blocked(id, token, user_id, us.locale).await {
+                            return;
+                        }
                         let sub = opts
                             .first()
                             .and_then(|o| o.get("name"))
@@ -1364,6 +1482,9 @@ impl BotEngine {
                         }
                     }
                     "redeem" => {
+                        if self.reject_if_blocked(id, token, user_id, us.locale).await {
+                            return;
+                        }
                         let _ = self.discord.defer_ephemeral(id, token).await;
                         let explicit = get_opt_str(&opts, "codes").map(parse_codes_input);
                         let uid_opt = get_opt_str(&opts, "account_uid");
@@ -1387,6 +1508,9 @@ impl BotEngine {
                         }
                     }
                     "history" => {
+                        if self.reject_if_blocked(id, token, user_id, us.locale).await {
+                            return;
+                        }
                         let uid_opt = get_opt_str(&opts, "account_uid");
                         let limit = get_opt_u64(&opts, "limit").unwrap_or(15) as usize;
                         let target = match uid_opt {
@@ -1584,6 +1708,9 @@ impl BotEngine {
                         }
                     }
                     "settings" => {
+                        if self.reject_if_blocked(id, token, user_id, us.locale).await {
+                            return;
+                        }
                         let (embed, comps) = build_settings_embed_and_components(&us);
                         let _ = self
                             .discord
@@ -1764,6 +1891,419 @@ impl BotEngine {
                             _ => {}
                         }
                     }
+                    "admin" => {
+                        if !self.settings.is_admin(user_id) {
+                            let _ = self
+                                .discord
+                                .respond_ephemeral_text(id, token, "Admin only.")
+                                .await;
+                            return;
+                        }
+                        let sub = opts
+                            .first()
+                            .and_then(|o| o.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let sub_opts = opts
+                            .first()
+                            .and_then(|o| o.get("options"))
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        match sub {
+                            "users" => {
+                                let page = get_opt_u64(&sub_opts, "page").unwrap_or(1) as usize;
+                                let accounts = self.store.list_all_accounts().await;
+                                let blocked = self.store.list_blocked_users().await;
+                                let (embed, comps) = build_admin_users_embed_and_components(
+                                    &accounts, &blocked, page, us.locale,
+                                );
+                                let _ = self
+                                    .discord
+                                    .respond_ephemeral_embed(id, token, embed, Some(comps))
+                                    .await;
+                            }
+                            "add" => {
+                                let Some(target_user_id) =
+                                    get_opt_u64(&sub_opts, "user").filter(|&u| u > 0)
+                                else {
+                                    let _ = self
+                                        .discord
+                                        .respond_ephemeral_text(id, token, "❌ Invalid target user.")
+                                        .await;
+                                    return;
+                                };
+                                let was_blocked =
+                                    self.store.unblock_user(target_user_id).await.unwrap_or(false);
+                                let target_name = get_resolved_username(&payload, target_user_id);
+                                let raw_tok_opt = get_opt_str(&sub_opts, "token")
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+
+                                if let Some(raw_tok) = raw_tok_opt {
+                                    let parsed = match extract_credentials_from_capture(raw_tok) {
+                                        Ok(p) => p,
+                                        Err(e) => {
+                                            let _ = self
+                                                .discord
+                                                .respond_ephemeral_text(id, token, &format!("❌ {e}"))
+                                                .await;
+                                            return;
+                                        }
+                                    };
+                                    let uid = get_opt_str(&sub_opts, "uid")
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .or_else(|| parsed.role_id.clone())
+                                        .unwrap_or_default();
+                                    if uid.is_empty() {
+                                        let msg = match us.locale {
+                                            Locale::En => "❌ Missing UID (provide `uid` or JSON containing `roleId`).",
+                                            Locale::Vi => "❌ Thiếu UID (hãy điền `uid` hoặc dùng JSON có chứa `roleId`).",
+                                        };
+                                        let _ = self
+                                            .discord
+                                            .respond_ephemeral_text(id, token, msg)
+                                            .await;
+                                        return;
+                                    }
+                                    let nick = get_opt_str(&sub_opts, "nickname")
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .unwrap_or(target_name);
+                                    let server = normalize_server(
+                                        get_opt_str(&sub_opts, "server").unwrap_or("ASIA"),
+                                    );
+                                    let enc = match self.cipher.encrypt(&parsed.to_canonical_json()) {
+                                        Ok(e) => e,
+                                        Err(e) => {
+                                            let _ = self
+                                                .discord
+                                                .respond_ephemeral_text(id, token, &format!("❌ {e}"))
+                                                .await;
+                                            return;
+                                        }
+                                    };
+                                    match self
+                                        .store
+                                        .add_account(
+                                            target_user_id,
+                                            uid,
+                                            nick,
+                                            server,
+                                            None,
+                                            enc,
+                                            true,
+                                            true,
+                                        )
+                                        .await
+                                    {
+                                        Ok(saved) => {
+                                            let unblock_note = match (was_blocked, us.locale) {
+                                                (true, Locale::En) => " (unblocked)",
+                                                (true, Locale::Vi) => " (đã gỡ chặn)",
+                                                (false, _) => "",
+                                            };
+                                            let msg = match us.locale {
+                                                Locale::En => format!(
+                                                    "✅ Linked **{} ({})** on `{}` for <@{target_user_id}>{unblock_note}.",
+                                                    saved.nickname, saved.uid, saved.server
+                                                ),
+                                                Locale::Vi => format!(
+                                                    "✅ Đã liên kết **{} ({})** (`{}`) cho <@{target_user_id}>{unblock_note}.",
+                                                    saved.nickname, saved.uid, saved.server
+                                                ),
+                                            };
+                                            let _ = self
+                                                .discord
+                                                .respond_ephemeral_text(id, token, &msg)
+                                                .await;
+                                            let eng = self.clone();
+                                            tokio::spawn(async move {
+                                                eng.handle_account_connected(target_user_id, saved)
+                                                    .await;
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = self
+                                                .discord
+                                                .respond_ephemeral_text(id, token, &format!("❌ {e}"))
+                                                .await;
+                                        }
+                                    }
+                                } else {
+                                    let target_locale =
+                                        self.store.get_user_settings(target_user_id).await.locale;
+                                    let send_dm = get_opt_bool(&sub_opts, "send_dm").unwrap_or(false);
+                                    match self
+                                        .store
+                                        .create_connect_session(
+                                            target_user_id,
+                                            target_name,
+                                            target_locale,
+                                            self.settings.connect_token_ttl_seconds,
+                                        )
+                                        .await
+                                    {
+                                        Ok(sess) => {
+                                            let url = format!(
+                                                "{}/connect?token={}",
+                                                self.settings.public_base_url, sess.token
+                                            );
+                                            let ttl_min =
+                                                self.settings.connect_token_ttl_seconds / 60;
+                                            let dm_note = if send_dm {
+                                                let dm_embed = build_connect_portal_embed(
+                                                    &sess,
+                                                    self.settings.connect_token_ttl_seconds,
+                                                );
+                                                let dm_comps =
+                                                    build_link_buttons(&url, target_locale, false);
+                                                match self
+                                                    .discord
+                                                    .send_dm(
+                                                        target_user_id,
+                                                        dm_embed,
+                                                        Some(dm_comps),
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(()) => match us.locale {
+                                                        Locale::En => "\n📩 DM sent to user.",
+                                                        Locale::Vi => {
+                                                            "\n📩 Đã gửi link qua DM cho người dùng."
+                                                        }
+                                                    },
+                                                    Err(_) => match us.locale {
+                                                        Locale::En => {
+                                                            "\n⚠️ Could not send DM (user may have DMs closed)."
+                                                        }
+                                                        Locale::Vi => {
+                                                            "\n⚠️ Không thể gửi DM (người dùng có thể đang khóa DM)."
+                                                        }
+                                                    },
+                                                }
+                                            } else {
+                                                ""
+                                            };
+                                            let unblock_note = match (was_blocked, us.locale) {
+                                                (true, Locale::En) => {
+                                                    "\n🔓 User was removed from the block list."
+                                                }
+                                                (true, Locale::Vi) => {
+                                                    "\n🔓 Đã gỡ chặn người dùng này."
+                                                }
+                                                (false, _) => "",
+                                            };
+                                            let (title, desc) = match us.locale {
+                                                Locale::En => (
+                                                    "🔗 Connect Link Created",
+                                                    format!(
+                                                        "One-time Connect Portal link for <@{target_user_id}> (expires in **{ttl_min} min**):{unblock_note}{dm_note}\n\n{url}"
+                                                    ),
+                                                ),
+                                                Locale::Vi => (
+                                                    "🔗 Đã tạo link kết nối",
+                                                    format!(
+                                                        "Link Connect Portal dùng 1 lần cho <@{target_user_id}> (hết hạn sau **{ttl_min} phút**):{unblock_note}{dm_note}\n\n{url}"
+                                                    ),
+                                                ),
+                                            };
+                                            let embed = json!({
+                                                "title": title,
+                                                "description": desc,
+                                                "color": 0x5865F2,
+                                                "timestamp": Utc::now().to_rfc3339(),
+                                            });
+                                            let comps = build_link_buttons(&url, us.locale, false);
+                                            let _ = self
+                                                .discord
+                                                .respond_ephemeral_embed(
+                                                    id,
+                                                    token,
+                                                    embed,
+                                                    Some(comps),
+                                                )
+                                                .await;
+                                        }
+                                        Err(e) => {
+                                            let _ = self
+                                                .discord
+                                                .respond_ephemeral_text(id, token, &format!("❌ {e}"))
+                                                .await;
+                                        }
+                                    }
+                                }
+                            }
+                            "remove" => {
+                                let Some(target_user_id) =
+                                    get_opt_u64(&sub_opts, "user").filter(|&u| u > 0)
+                                else {
+                                    let _ = self
+                                        .discord
+                                        .respond_ephemeral_text(id, token, "❌ Invalid target user.")
+                                        .await;
+                                    return;
+                                };
+                                let uid_opt = get_opt_str(&sub_opts, "uid")
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let should_block = get_opt_bool(&sub_opts, "block").unwrap_or(false);
+                                if should_block && self.settings.is_admin(target_user_id) {
+                                    let msg = match us.locale {
+                                        Locale::En => "❌ Cannot block an admin user.",
+                                        Locale::Vi => "❌ Không thể chặn tài khoản admin.",
+                                    };
+                                    let _ = self
+                                        .discord
+                                        .respond_ephemeral_text(id, token, msg)
+                                        .await;
+                                    return;
+                                }
+
+                                let removal_line = if let Some(uid) = uid_opt {
+                                    match self.store.get_account_by_uid(target_user_id, uid).await {
+                                        Some(acc) => {
+                                            match self
+                                                .store
+                                                .delete_account(acc.id, target_user_id)
+                                                .await
+                                            {
+                                                Ok(true) => match us.locale {
+                                                    Locale::En => format!(
+                                                        "🗑️ Removed **{} ({})** for <@{target_user_id}>.",
+                                                        acc.nickname, acc.uid
+                                                    ),
+                                                    Locale::Vi => format!(
+                                                        "🗑️ Đã xóa tài khoản **{} ({})** của <@{target_user_id}>.",
+                                                        acc.nickname, acc.uid
+                                                    ),
+                                                },
+                                                Ok(false) => match us.locale {
+                                                    Locale::En => format!(
+                                                        "UID `{uid}` not found for <@{target_user_id}>."
+                                                    ),
+                                                    Locale::Vi => format!(
+                                                        "Không tìm thấy UID `{uid}` của <@{target_user_id}>."
+                                                    ),
+                                                },
+                                                Err(e) => format!("❌ {e}"),
+                                            }
+                                        }
+                                        None => match us.locale {
+                                            Locale::En => format!(
+                                                "UID `{uid}` not found for <@{target_user_id}>."
+                                            ),
+                                            Locale::Vi => format!(
+                                                "Không tìm thấy UID `{uid}` của <@{target_user_id}>."
+                                            ),
+                                        },
+                                    }
+                                } else {
+                                    match self
+                                        .store
+                                        .delete_all_accounts_for_user(target_user_id)
+                                        .await
+                                    {
+                                        Ok(count) => match us.locale {
+                                            Locale::En => format!(
+                                                "🗑️ Removed **{count}** account(s) (and history/open links) for <@{target_user_id}>."
+                                            ),
+                                            Locale::Vi => format!(
+                                                "🗑️ Đã xóa **{count}** tài khoản (kèm lịch sử & link đang mở) của <@{target_user_id}>."
+                                            ),
+                                        },
+                                        Err(e) => format!("❌ {e}"),
+                                    }
+                                };
+
+                                let block_line = if should_block {
+                                    match self.store.block_user(target_user_id).await {
+                                        Ok(true) => match us.locale {
+                                            Locale::En => "\n⛔ User added to block list.",
+                                            Locale::Vi => "\n⛔ Đã thêm người dùng vào danh sách chặn.",
+                                        },
+                                        Ok(false) => match us.locale {
+                                            Locale::En => "\n⛔ User was already blocked.",
+                                            Locale::Vi => "\n⛔ Người dùng đã nằm trong danh sách chặn từ trước.",
+                                        },
+                                        Err(e) => {
+                                            let _ = self
+                                                .discord
+                                                .respond_ephemeral_text(
+                                                    id,
+                                                    token,
+                                                    &format!("{removal_line}\n❌ {e}"),
+                                                )
+                                                .await;
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    ""
+                                };
+
+                                let _ = self
+                                    .discord
+                                    .respond_ephemeral_text(
+                                        id,
+                                        token,
+                                        &format!("{removal_line}{block_line}"),
+                                    )
+                                    .await;
+                            }
+                            "unblock" => {
+                                let Some(target_user_id) =
+                                    get_opt_u64(&sub_opts, "user").filter(|&u| u > 0)
+                                else {
+                                    let _ = self
+                                        .discord
+                                        .respond_ephemeral_text(id, token, "❌ Invalid target user.")
+                                        .await;
+                                    return;
+                                };
+                                match self.store.unblock_user(target_user_id).await {
+                                    Ok(true) => {
+                                        let msg = match us.locale {
+                                            Locale::En => {
+                                                format!("🔓 Unblocked <@{target_user_id}>.")
+                                            }
+                                            Locale::Vi => {
+                                                format!("🔓 Đã gỡ chặn <@{target_user_id}>.")
+                                            }
+                                        };
+                                        let _ = self
+                                            .discord
+                                            .respond_ephemeral_text(id, token, &msg)
+                                            .await;
+                                    }
+                                    Ok(false) => {
+                                        let msg = match us.locale {
+                                            Locale::En => {
+                                                format!("<@{target_user_id}> is not blocked.")
+                                            }
+                                            Locale::Vi => {
+                                                format!("<@{target_user_id}> không nằm trong danh sách chặn.")
+                                            }
+                                        };
+                                        let _ = self
+                                            .discord
+                                            .respond_ephemeral_text(id, token, &msg)
+                                            .await;
+                                    }
+                                    Err(e) => {
+                                        let _ = self
+                                            .discord
+                                            .respond_ephemeral_text(id, token, &format!("❌ {e}"))
+                                            .await;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1774,6 +2314,14 @@ impl BotEngine {
                     .and_then(|d| d.get("custom_id"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
+
+                if (cid.starts_with("sp_acc:")
+                    || cid == "sp_buddy:new_code_redeem_now"
+                    || cid.starts_with("sp_settings:"))
+                    && self.reject_if_blocked(id, token, user_id, us.locale).await
+                {
+                    return;
+                }
 
                 match cid {
                     "sp_acc:select" => {
@@ -1940,7 +2488,28 @@ impl BotEngine {
                         }
                     }
                     _ => {
-                        if let Some(rest_id) = cid.strip_prefix("sp_settings:") {
+                        if let Some(rest) = cid.strip_prefix("sp_admin:users:") {
+                            if !self.settings.is_admin(user_id) {
+                                let _ = self
+                                    .discord
+                                    .respond_ephemeral_text(id, token, "Admin only.")
+                                    .await;
+                                return;
+                            }
+                            let page = rest
+                                .split_once(':')
+                                .and_then(|(_, p)| p.parse::<usize>().ok())
+                                .unwrap_or(1);
+                            let accounts = self.store.list_all_accounts().await;
+                            let blocked = self.store.list_blocked_users().await;
+                            let (embed, comps) = build_admin_users_embed_and_components(
+                                &accounts, &blocked, page, us.locale,
+                            );
+                            let _ = self
+                                .discord
+                                .update_message_embed(id, token, embed, comps)
+                                .await;
+                        } else if let Some(rest_id) = cid.strip_prefix("sp_settings:") {
                             if let Some((owner_s, field)) = rest_id.split_once(':') {
                                 let owner = owner_s.parse::<u64>().unwrap_or(0);
                                 if owner != user_id {
@@ -2036,6 +2605,11 @@ impl BotEngine {
                     .and_then(|d| d.get("custom_id"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if (cid == "sp_modal:add_account" || cid == "sp_modal:rename_account")
+                    && self.reject_if_blocked(id, token, user_id, us.locale).await
+                {
+                    return;
+                }
                 if cid == "sp_modal:add_account" {
                     let fields = extract_modal_fields(&payload);
                     let raw_tok = fields.get("token").cloned().unwrap_or_default();
@@ -2161,7 +2735,10 @@ impl BotEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_custom_source_input;
+    use super::{
+        get_resolved_username, normalize_custom_source_input, slash_commands_definition,
+    };
+    use serde_json::{json, Value};
 
     #[test]
     fn custom_source_normalizes_x_handles_and_urls() {
@@ -2187,5 +2764,40 @@ mod tests {
         );
         assert!(normalize_custom_source_input("not-a-url", "webpage").is_err());
         assert!(normalize_custom_source_input("@bad handle!", "x").is_err());
+    }
+
+    #[test]
+    fn slash_commands_include_admin_suite() {
+        let defs = slash_commands_definition();
+        let arr = defs.as_array().unwrap();
+        assert_eq!(arr.len(), 10);
+        let admin = arr
+            .iter()
+            .find(|c| c.get("name").and_then(Value::as_str) == Some("admin"))
+            .expect("missing /admin command");
+        assert_eq!(admin["default_member_permissions"], "8");
+        let subs: Vec<&str> = admin["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(subs, vec!["users", "add", "remove", "unblock"]);
+    }
+
+    #[test]
+    fn resolved_username_prefers_global_name_then_username_then_fallback() {
+        let p_global = json!({
+            "data": { "resolved": { "users": { "123": { "global_name": "Ashley Fan", "username": "ashley_u" } } } }
+        });
+        assert_eq!(get_resolved_username(&p_global, 123), "Ashley Fan");
+
+        let p_user = json!({
+            "data": { "resolved": { "users": { "123": { "global_name": "", "username": "ashley_u" } } } }
+        });
+        assert_eq!(get_resolved_username(&p_user, 123), "ashley_u");
+
+        let p_missing = json!({});
+        assert_eq!(get_resolved_username(&p_missing, 123), "user-123");
     }
 }

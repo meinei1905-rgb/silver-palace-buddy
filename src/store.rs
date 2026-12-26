@@ -47,6 +47,8 @@ pub struct StoreData {
     pub webhooks: Vec<WebhookSubscription>,
     #[serde(default)]
     pub last_keepalive_sent_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub blocked_users: HashSet<u64>,
 }
 
 fn default_next_id() -> u64 {
@@ -457,6 +459,78 @@ impl Store {
         accs
     }
 
+    pub async fn list_all_accounts(&self) -> Vec<GameAccount> {
+        let guard = self.inner.read().await;
+        let mut accs = guard.game_accounts.clone();
+        accs.sort_by_key(|a| (a.discord_user_id, !a.is_default, a.id));
+        accs
+    }
+
+    pub async fn list_blocked_users(&self) -> Vec<u64> {
+        let guard = self.inner.read().await;
+        let mut ids: Vec<u64> = guard.blocked_users.iter().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    pub async fn is_user_blocked(&self, discord_user_id: u64) -> bool {
+        let guard = self.inner.read().await;
+        guard.blocked_users.contains(&discord_user_id)
+    }
+
+    pub async fn block_user(&self, discord_user_id: u64) -> Result<bool, String> {
+        let mut guard = self.inner.write().await;
+        let inserted = guard.blocked_users.insert(discord_user_id);
+        let before_sessions = guard.connect_sessions.len();
+        guard
+            .connect_sessions
+            .retain(|_, s| s.discord_user_id != discord_user_id);
+        let cleared_sessions = guard.connect_sessions.len() < before_sessions;
+        if inserted || cleared_sessions {
+            self.save_locked(&mut guard).await?;
+        }
+        Ok(inserted)
+    }
+
+    pub async fn unblock_user(&self, discord_user_id: u64) -> Result<bool, String> {
+        let mut guard = self.inner.write().await;
+        let removed = guard.blocked_users.remove(&discord_user_id);
+        if removed {
+            self.save_locked(&mut guard).await?;
+        }
+        Ok(removed)
+    }
+
+    pub async fn delete_all_accounts_for_user(
+        &self,
+        discord_user_id: u64,
+    ) -> Result<usize, String> {
+        let mut guard = self.inner.write().await;
+        let removed_ids: HashSet<u64> = guard
+            .game_accounts
+            .iter()
+            .filter(|a| a.discord_user_id == discord_user_id)
+            .map(|a| a.id)
+            .collect();
+        if !removed_ids.is_empty() {
+            guard
+                .game_accounts
+                .retain(|a| a.discord_user_id != discord_user_id);
+            guard
+                .redemption_history
+                .retain(|h| !removed_ids.contains(&h.account_id));
+        }
+        let before_sessions = guard.connect_sessions.len();
+        guard
+            .connect_sessions
+            .retain(|_, s| s.discord_user_id != discord_user_id);
+        let cleared_sessions = guard.connect_sessions.len() < before_sessions;
+        if !removed_ids.is_empty() || cleared_sessions {
+            self.save_locked(&mut guard).await?;
+        }
+        Ok(removed_ids.len())
+    }
+
     pub async fn get_account_by_uid(&self, discord_user_id: u64, uid: &str) -> Option<GameAccount> {
         let clean = uid.trim();
         let guard = self.inner.read().await;
@@ -660,7 +734,10 @@ impl Store {
             .game_accounts
             .iter()
             .filter(|a| {
-                if !a.auto_redeem_enabled || !a.is_valid {
+                if !a.auto_redeem_enabled
+                    || !a.is_valid
+                    || guard.blocked_users.contains(&a.discord_user_id)
+                {
                     return false;
                 }
                 guard
@@ -678,7 +755,11 @@ impl Store {
         guard
             .game_accounts
             .iter()
-            .filter(|a| a.is_valid && a.auto_redeem_enabled)
+            .filter(|a| {
+                a.is_valid
+                    && a.auto_redeem_enabled
+                    && !guard.blocked_users.contains(&a.discord_user_id)
+            })
             .min_by_key(|a| {
                 (
                     !admin_ids.contains(&a.discord_user_id),
@@ -1451,6 +1532,136 @@ mod tests {
                 .unwrap();
             let picked2 = store.pick_probe_account(&[1001]).await.unwrap();
             assert_eq!(picked2.id, admin_alt.id);
+
+            let _ = tokio::fs::remove_file(&path).await;
+        });
+    }
+
+    #[test]
+    fn admin_user_listing_removal_blocking_and_legacy_compat() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let path = temp_store_path("admin_users_compat");
+            // Legacy JSON without blocked_users field must deserialize cleanly.
+            let legacy_json = r#"{
+                "next_account_id": 1,
+                "next_source_id": 1,
+                "next_webhook_id": 1,
+                "user_settings": {},
+                "game_accounts": [],
+                "gift_codes": {},
+                "redemption_history": [],
+                "guild_configs": {},
+                "guild_announcements": {},
+                "connect_sessions": {},
+                "source_watch_state": {},
+                "custom_sources": [],
+                "webhooks": [],
+                "last_keepalive_sent_at": null
+            }"#;
+            tokio::fs::write(&path, legacy_json).await.unwrap();
+
+            let store = Store::open(&path, Locale::Vi).await.unwrap();
+            assert!(store.list_blocked_users().await.is_empty());
+
+            let u2_a1 = store
+                .add_account(
+                    2002,
+                    "20001".to_string(),
+                    "UserTwoMain".to_string(),
+                    "ASIA".to_string(),
+                    None,
+                    "enc".to_string(),
+                    true,
+                    true,
+                )
+                .await
+                .unwrap();
+            let u2_a2 = store
+                .add_account(
+                    2002,
+                    "20002".to_string(),
+                    "UserTwoAlt".to_string(),
+                    "EUROPE".to_string(),
+                    None,
+                    "enc".to_string(),
+                    true,
+                    true,
+                )
+                .await
+                .unwrap();
+            store.set_default_account(2002, u2_a2.id).await.unwrap();
+
+            let u1_a1 = store
+                .add_account(
+                    1001,
+                    "10001".to_string(),
+                    "UserOneMain".to_string(),
+                    "ASIA".to_string(),
+                    None,
+                    "enc".to_string(),
+                    true,
+                    true,
+                )
+                .await
+                .unwrap();
+
+            // list_all_accounts groups by discord_user_id, default first.
+            let listed = store.list_all_accounts().await;
+            assert_eq!(listed.len(), 3);
+            assert_eq!(listed[0].id, u1_a1.id);
+            assert_eq!(listed[1].id, u2_a2.id);
+            assert_eq!(listed[2].id, u2_a1.id);
+
+            // Create connect sessions and redemption history.
+            let s1 = store
+                .create_connect_session(1001, "u1".to_string(), Locale::En, 900)
+                .await
+                .unwrap();
+            let s2 = store
+                .create_connect_session(2002, "u2".to_string(), Locale::Vi, 900)
+                .await
+                .unwrap();
+            store
+                .record_redemption(u2_a1.id, "SP111", RedeemStatus::Success, "ok")
+                .await
+                .unwrap();
+            store
+                .record_redemption(u1_a1.id, "SP111", RedeemStatus::Success, "ok")
+                .await
+                .unwrap();
+
+            // block_user clears open sessions and excludes from auto-redeem & probe.
+            assert!(store.block_user(1001).await.unwrap());
+            assert!(store.is_user_blocked(1001).await);
+            assert!(!store.block_user(1001).await.unwrap());
+            assert_eq!(store.list_blocked_users().await, vec![1001]);
+            assert!(store.get_connect_session(&s1.token).await.is_none());
+            assert!(store.get_connect_session(&s2.token).await.is_some());
+            assert!(store
+                .list_auto_redeem_accounts()
+                .await
+                .iter()
+                .all(|a| a.discord_user_id != 1001));
+            assert_eq!(store.pick_probe_account(&[1001]).await.unwrap().discord_user_id, 2002);
+
+            // unblock_user restores eligibility.
+            assert!(store.unblock_user(1001).await.unwrap());
+            assert!(!store.is_user_blocked(1001).await);
+            assert!(!store.unblock_user(1001).await.unwrap());
+            assert_eq!(store.pick_probe_account(&[1001]).await.unwrap().discord_user_id, 1001);
+
+            // delete_all_accounts_for_user deletes accounts, history, and sessions for target only.
+            let removed = store.delete_all_accounts_for_user(2002).await.unwrap();
+            assert_eq!(removed, 2);
+            assert!(store.list_accounts(2002).await.is_empty());
+            assert!(store.get_redemption_history(u2_a1.id, 10).await.is_empty());
+            assert!(store.get_connect_session(&s2.token).await.is_none());
+            assert_eq!(store.list_accounts(1001).await.len(), 1);
+            assert_eq!(store.get_redemption_history(u1_a1.id, 10).await.len(), 1);
 
             let _ = tokio::fs::remove_file(&path).await;
         });
