@@ -9,12 +9,14 @@ use serde_json::{json, Value};
 use crate::elementa::GIFT_PORTAL_URL;
 use crate::models::{
     CodeCheckAction, CodeCheckReport, ConnectSession, CustomSource, GameAccount, GiftCode, Locale,
-    RedeemResult, RedeemStatus, RedemptionRecord, SourceWatchState, UserSettings,
+    RedeemResult, RedeemStatus, RedemptionRecord, SourceWatchState, StaminaTracker, UserSettings,
+    VITALITY_CAP,
 };
 
 pub const COLOR_REDEEM_RESULTS: u32 = 0x5865F2;
 pub const COLOR_NEW_CODES: u32 = 0x7C93C3;
 pub const COLOR_ACCOUNTS_PANEL: u32 = 0x8FA8D6;
+pub const COLOR_STAMINA: u32 = 0x4CC9F0;
 pub const COLOR_AUTH_ERROR: u32 = 0xED4245;
 pub const COLOR_SUCCESS: u32 = 0x57F287;
 pub const COLOR_REMINDER: u32 = 0xFEE75C;
@@ -228,9 +230,16 @@ pub fn build_accounts_panel(
         embed["thumbnail"] = json!({ "url": icon });
     }
 
-    let select_options: Vec<Value> = accounts
-        .iter()
-        .take(25)
+    let mut visible_accounts: Vec<&GameAccount> = Vec::with_capacity(accounts.len().min(25));
+    if accounts.iter().take(25).any(|a| a.id == selected.id) {
+        visible_accounts.extend(accounts.iter().take(25));
+    } else {
+        visible_accounts.push(selected);
+        visible_accounts.extend(accounts.iter().filter(|a| a.id != selected.id).take(24));
+    }
+
+    let select_options: Vec<Value> = visible_accounts
+        .into_iter()
         .map(|acc| {
             let label = format!("{} ({})", acc.nickname, acc.uid);
             let status_txt = match (loc, acc.is_valid) {
@@ -939,6 +948,346 @@ pub fn build_keepalive_reminder_embed(url: &str, days: u64, locale: Locale) -> (
     (embed, components)
 }
 
+fn render_vitality_bar(current: u32, cap: u32) -> String {
+    let blocks = 12usize;
+    let filled = ((current.min(cap) as usize) * blocks)
+        .checked_div(cap as usize)
+        .unwrap_or(blocks);
+    let empty = blocks.saturating_sub(filled);
+    let pct = (current.min(cap) * 100).checked_div(cap).unwrap_or(100);
+    let mut bar = String::with_capacity(blocks * 3 + 16);
+    bar.push('[');
+    for _ in 0..filled {
+        bar.push('█');
+    }
+    for _ in 0..empty {
+        bar.push('░');
+    }
+    bar.push(']');
+    if current > cap {
+        format!("`{bar}` **100%+** (+{})", current - cap)
+    } else {
+        format!("`{bar}` **{pct}%**")
+    }
+}
+
+/// Interactive `/stamina` panel for Silver Palace Vitality / Tinh Lực (cap 240, 1 per 6m).
+pub fn build_stamina_panel(
+    tracker: Option<&StaminaTracker>,
+    default_account: Option<&GameAccount>,
+    now: DateTime<Utc>,
+    locale: Locale,
+) -> (Value, Value) {
+    let (
+        title,
+        footer,
+        lbl_set,
+        lbl_empty,
+        lbl_alert_on,
+        lbl_alert_off,
+        lbl_thresh_prefix,
+    ) = match locale {
+        Locale::En => (
+            "⚡ Vitality Tracker — Silver Palace",
+            "Silver Palace has no web Vitality API yet — tap -30 / -60 after farming to keep DM alerts accurate to the minute.",
+            "✏️ Set Value",
+            "0 (Empty)",
+            "🔔 DM Alert: ON",
+            "🔕 DM Alert: OFF",
+            "🎯 Alert",
+        ),
+        Locale::Vi => (
+            "⚡ Theo dõi Tinh Lực — Silver Palace",
+            "Silver Palace chưa có API Tinh Lực trên web — bấm -30 / -60 sau khi đi phụ bản để nhắc DM chính xác từng phút.",
+            "✏️ Nhập số",
+            "0 (Hết)",
+            "🔔 Báo DM: BẬT",
+            "🔕 Báo DM: TẮT",
+            "🎯 Mốc",
+        ),
+    };
+
+    let mut embed = if let Some(tr) = tracker {
+        let current = tr.current_value(now);
+        let threshold = tr.alert_threshold.min(VITALITY_CAP);
+        let bar = render_vitality_bar(current, VITALITY_CAP);
+
+        let next_txt = match (locale, tr.next_point_at(now)) {
+            (_, Some(ts)) => format!("<t:{}:R>", ts.timestamp()),
+            (Locale::En, None) => "Capped (no natural regen)".to_string(),
+            (Locale::Vi, None) => "Đã đạt trần (ngừng hồi tự nhiên)".to_string(),
+        };
+        let target_txt = match (locale, tr.target_at(threshold, now)) {
+            (_, Some(ts)) => format!("<t:{}:t> (<t:{}:R>)", ts.timestamp(), ts.timestamp()),
+            (Locale::En, None) => "Reached ✅".to_string(),
+            (Locale::Vi, None) => "Đã đạt mốc ✅".to_string(),
+        };
+        let full_txt = match (locale, tr.full_at(now)) {
+            (_, Some(ts)) => format!("<t:{}:t> (<t:{}:R>)", ts.timestamp(), ts.timestamp()),
+            (Locale::En, None) => "Full ✅".to_string(),
+            (Locale::Vi, None) => "Đã đầy ✅".to_string(),
+        };
+
+        let (f_vit, f_regen, f_next, f_thresh, f_full, f_alert, regen_val, alert_val) =
+            match locale {
+                Locale::En => (
+                    "Current Vitality",
+                    "Regen Rate",
+                    "Next +1",
+                    format!("Alert Target ({threshold}/{VITALITY_CAP})"),
+                    format!("Full ({VITALITY_CAP}/{VITALITY_CAP})"),
+                    "DM Alert",
+                    "`1 / 6 min` (`10 / hr`)",
+                    if tr.alert_enabled {
+                        format!("🟢 **ON** at `{threshold}/{VITALITY_CAP}`")
+                    } else {
+                        "⚪ **OFF**".to_string()
+                    },
+                ),
+                Locale::Vi => (
+                    "Tinh Lực hiện tại",
+                    "Tốc độ hồi",
+                    "Hồi +1 tiếp theo",
+                    format!("Đạt mốc báo ({threshold}/{VITALITY_CAP})"),
+                    format!("Đầy ({VITALITY_CAP}/{VITALITY_CAP})"),
+                    "Nhắc qua DM",
+                    "`1 / 6 phút` (`10 / giờ`)",
+                    if tr.alert_enabled {
+                        format!("🟢 **BẬT** tại `{threshold}/{VITALITY_CAP}`")
+                    } else {
+                        "⚪ **TẮT**".to_string()
+                    },
+                ),
+            };
+
+        let color = if current >= VITALITY_CAP {
+            COLOR_AUTH_ERROR
+        } else if current >= threshold {
+            COLOR_REMINDER
+        } else {
+            COLOR_STAMINA
+        };
+
+        json!({
+            "title": title,
+            "description": format!("⚡ **{current} / {VITALITY_CAP}**\n{bar}"),
+            "color": color,
+            "fields": [
+                { "name": f_vit, "value": format!("`{current}/{VITALITY_CAP}`"), "inline": true },
+                { "name": f_regen, "value": regen_val, "inline": true },
+                { "name": f_next, "value": next_txt, "inline": true },
+                { "name": f_thresh, "value": target_txt, "inline": true },
+                { "name": f_full, "value": full_txt, "inline": true },
+                { "name": f_alert, "value": alert_val, "inline": true },
+            ],
+            "footer": { "text": footer },
+            "timestamp": now.to_rfc3339(),
+        })
+    } else {
+        let desc = match locale {
+            Locale::En => format!(
+                "No Vitality value synced yet.\n\n\
+                • **Max Cap:** `{VITALITY_CAP}` (no natural overflow)\n\
+                • **Regen Rate:** `1` every `6 min` (`10/hr`, `24h` from `0 → {VITALITY_CAP}`)\n\
+                • **Quick Controls:** `-30` (standard run), `-60` (2× run), `+60` (Stabiliser)\n\n\
+                Tap **✏️ Set Value** below or run `/stamina current:171` to start live tracking & DM alerts!"
+            ),
+            Locale::Vi => format!(
+                "Bạn chưa đồng bộ số Tinh Lực hiện tại.\n\n\
+                • **Giới hạn tối đa:** `{VITALITY_CAP}` (không tự tích lũy tràn)\n\
+                • **Tốc độ hồi:** `1` mỗi `6 phút` (`10/giờ`, `24 giờ` từ `0 → {VITALITY_CAP}`)\n\
+                • **Nút thao tác nhanh:** `-30` (1 lượt), `-60` (lượt ×2), `+60` (Stabiliser)\n\n\
+                Bấm **✏️ Nhập số** bên dưới hoặc chạy `/stamina current:171` để bắt đầu đếm giờ và nhận nhắc DM!"
+            ),
+        };
+        json!({
+            "title": title,
+            "description": desc,
+            "color": COLOR_STAMINA,
+            "footer": { "text": footer },
+            "timestamp": now.to_rfc3339(),
+        })
+    };
+
+    if let Some(acc) = default_account {
+        let mut author = json!({ "name": format!("{} ({})", acc.nickname, acc.uid) });
+        if let Some(icon) = safe_http(&acc.avatar_url) {
+            author["icon_url"] = Value::String(icon.to_string());
+        }
+        embed["author"] = author;
+    }
+
+    let no_tracker = tracker.is_none();
+    let alert_on = tracker.is_some_and(|t| t.alert_enabled);
+    let thresh = tracker.map_or(220, |t| t.alert_threshold.min(VITALITY_CAP));
+
+    let components = json!([
+        {
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "style": 1,
+                    "label": lbl_set,
+                    "custom_id": "sp_stam:modal",
+                    "disabled": false
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "-30",
+                    "custom_id": "sp_stam:adj:-30",
+                    "disabled": no_tracker
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "-60",
+                    "custom_id": "sp_stam:adj:-60",
+                    "disabled": no_tracker
+                },
+                {
+                    "type": 2,
+                    "style": 3,
+                    "label": "+60",
+                    "custom_id": "sp_stam:adj:+60",
+                    "disabled": no_tracker
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "↻",
+                    "custom_id": "sp_stam:refresh",
+                    "disabled": false
+                }
+            ]
+        },
+        {
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "style": 4,
+                    "label": lbl_empty,
+                    "custom_id": "sp_stam:set0",
+                    "disabled": no_tracker
+                },
+                {
+                    "type": 2,
+                    "style": if alert_on { 3 } else { 2 },
+                    "label": if alert_on { lbl_alert_on } else { lbl_alert_off },
+                    "custom_id": "sp_stam:toggle",
+                    "disabled": no_tracker
+                },
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": format!("{lbl_thresh_prefix}: {thresh}/{VITALITY_CAP}"),
+                    "custom_id": "sp_stam:cycle_thresh",
+                    "disabled": no_tracker
+                }
+            ]
+        }
+    ]);
+
+    (embed, components)
+}
+
+/// Proactive HoyoBuddy-style DM alert sent when Vitality reaches the user's configured threshold.
+pub fn build_stamina_alert_embed(
+    tracker: &StaminaTracker,
+    default_account: Option<&GameAccount>,
+    now: DateTime<Utc>,
+    locale: Locale,
+) -> (Value, Value) {
+    let current = tracker.current_value(now);
+    let threshold = tracker.alert_threshold.min(VITALITY_CAP);
+    let bar = render_vitality_bar(current, VITALITY_CAP);
+    let is_full = current >= VITALITY_CAP;
+
+    let full_line = match (locale, tracker.full_at(now)) {
+        (Locale::En, Some(ts)) => {
+            format!(
+                "Full `{VITALITY_CAP}/{VITALITY_CAP}` at <t:{}:t> (<t:{}:R>)",
+                ts.timestamp(),
+                ts.timestamp()
+            )
+        }
+        (Locale::En, None) => format!(
+            "Vitality is **FULL ({current}/{VITALITY_CAP})** — spend soon so regen isn't wasted!"
+        ),
+        (Locale::Vi, Some(ts)) => {
+            format!(
+                "Đầy `{VITALITY_CAP}/{VITALITY_CAP}` lúc <t:{}:t> (<t:{}:R>)",
+                ts.timestamp(),
+                ts.timestamp()
+            )
+        }
+        (Locale::Vi, None) => format!(
+            "Tinh Lực đã **ĐẦY ({current}/{VITALITY_CAP})** — vào xả ngay để tránh tràn nhé!"
+        ),
+    };
+
+    let (title, footer, lbl_empty, lbl_set) = match locale {
+        Locale::En => (
+            if is_full {
+                "⚡ Vitality Full!"
+            } else {
+                "⚡ Vitality Alert — Almost Full!"
+            },
+            "Tap a button below after farming or configure with /stamina",
+            "0 (Empty)",
+            "✏️ Set Value",
+        ),
+        Locale::Vi => (
+            if is_full {
+                "⚡ Tinh Lực đã đầy!"
+            } else {
+                "⚡ Nhắc Tinh Lực — Sắp đầy rồi!"
+            },
+            "Bấm nhanh bên dưới sau khi xả hoặc điều chỉnh bằng /stamina",
+            "0 (Hết)",
+            "✏️ Nhập số",
+        ),
+    };
+
+    let desc = match locale {
+        Locale::En => format!(
+            "⚡ **{current} / {VITALITY_CAP}** (reached alert threshold `{threshold}/{VITALITY_CAP}`)\n{bar}\n\n{full_line}"
+        ),
+        Locale::Vi => format!(
+            "⚡ **{current} / {VITALITY_CAP}** (đã chạm mốc nhắc `{threshold}/{VITALITY_CAP}`)\n{bar}\n\n{full_line}"
+        ),
+    };
+
+    let mut embed = json!({
+        "title": title,
+        "description": desc,
+        "color": if is_full { COLOR_AUTH_ERROR } else { COLOR_REMINDER },
+        "footer": { "text": footer },
+        "timestamp": now.to_rfc3339(),
+    });
+    if let Some(acc) = default_account {
+        let mut author = json!({ "name": format!("{} ({})", acc.nickname, acc.uid) });
+        if let Some(icon) = safe_http(&acc.avatar_url) {
+            author["icon_url"] = Value::String(icon.to_string());
+        }
+        embed["author"] = author;
+    }
+
+    let components = json!([{
+        "type": 1,
+        "components": [
+            { "type": 2, "style": 2, "label": "-30", "custom_id": "sp_stam:adj:-30" },
+            { "type": 2, "style": 2, "label": "-60", "custom_id": "sp_stam:adj:-60" },
+            { "type": 2, "style": 4, "label": lbl_empty, "custom_id": "sp_stam:set0" },
+            { "type": 2, "style": 1, "label": lbl_set, "custom_id": "sp_stam:modal" }
+        ]
+    }]);
+
+    (embed, components)
+}
+
 pub const ADMIN_USERS_PAGE_SIZE: usize = 10;
 
 /// Admin-only paginated user & account overview embed. Never includes auth tokens or passwords.
@@ -1091,14 +1440,15 @@ mod tests {
     use super::{
         build_accounts_panel, build_admin_users_embed_and_components,
         build_code_check_report_embed, build_redemption_results_embed, build_sources_embed,
-        truncate_utf8, COLOR_ACCOUNTS_PANEL, COLOR_AUTH_ERROR, COLOR_REDEEM_RESULTS,
-        COLOR_REMINDER,
+        build_stamina_alert_embed, build_stamina_panel, truncate_utf8, COLOR_ACCOUNTS_PANEL,
+        COLOR_AUTH_ERROR, COLOR_REDEEM_RESULTS, COLOR_REMINDER, COLOR_STAMINA,
     };
     use crate::models::{
         CodeCheckAction, CodeCheckEntry, CodeCheckReport, GameAccount, Locale, RedeemResult,
-        RedeemStatus, UserSettings,
+        RedeemStatus, StaminaTracker, UserSettings,
     };
     use chrono::Utc;
+    use std::collections::HashSet;
 
     fn sample_account(id: u64, uid: &str, nick: &str, is_default: bool) -> GameAccount {
         let now = Utc::now();
@@ -1328,5 +1678,92 @@ mod tests {
         assert_eq!(comps2[0]["components"][0]["disabled"], false);
         assert_eq!(comps2[0]["components"][2]["disabled"], true);
         assert_eq!(comps2[0]["components"][0]["custom_id"], "sp_admin:users:prev:1");
+    }
+
+    #[test]
+    fn stamina_panel_and_alert_embed_render_en_vi_and_unique_ids() {
+        let now = Utc::now();
+        let acc = sample_account(1, "100000002", "Detective", true);
+
+        let (empty_emb, empty_comps) = build_stamina_panel(None, Some(&acc), now, Locale::Vi);
+        assert_eq!(empty_emb["author"]["name"], "Detective (100000002)");
+        assert_eq!(empty_emb["color"], COLOR_STAMINA);
+        assert_eq!(empty_comps.as_array().unwrap().len(), 2);
+        let mut ids = HashSet::new();
+        for row in empty_comps.as_array().unwrap() {
+            for btn in row["components"].as_array().unwrap() {
+                let cid = btn["custom_id"].as_str().unwrap();
+                assert!(ids.insert(cid.to_string()), "duplicate custom_id: {cid}");
+                if cid == "sp_stam:modal" || cid == "sp_stam:refresh" {
+                    assert_eq!(btn["disabled"], false);
+                } else {
+                    assert_eq!(btn["disabled"], true);
+                }
+            }
+        }
+        assert_eq!(ids.len(), 8);
+
+        let tr = StaminaTracker {
+            discord_user_id: 42,
+            base_value: 171,
+            synced_at: now,
+            alert_threshold: 220,
+            alert_enabled: true,
+            last_alerted_for_sync_at: None,
+            updated_at: now,
+        };
+        let (en_emb, en_comps) = build_stamina_panel(Some(&tr), Some(&acc), now, Locale::En);
+        assert_eq!(en_emb["title"], "⚡ Vitality Tracker — Silver Palace");
+        assert!(en_emb["description"].as_str().unwrap().contains("171 / 240"));
+        assert!(en_emb["footer"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("-30 / -60"));
+        for row in en_comps.as_array().unwrap() {
+            for btn in row["components"].as_array().unwrap() {
+                assert_eq!(btn["disabled"], false);
+            }
+        }
+
+        let alert_tr = StaminaTracker {
+            base_value: 220,
+            ..tr
+        };
+        let (dm_emb, dm_comps) = build_stamina_alert_embed(&alert_tr, Some(&acc), now, Locale::Vi);
+        assert_eq!(dm_emb["author"]["name"], "Detective (100000002)");
+        assert_eq!(dm_emb["color"], COLOR_REMINDER);
+        assert!(dm_emb["description"].as_str().unwrap().contains("220 / 240"));
+        let dm_btns = dm_comps[0]["components"].as_array().unwrap();
+        assert_eq!(dm_btns.len(), 4);
+        let dm_ids: HashSet<&str> = dm_btns
+            .iter()
+            .map(|b| b["custom_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(dm_ids.len(), 4);
+        assert!(dm_ids.contains("sp_stam:adj:-30"));
+        assert!(dm_ids.contains("sp_stam:adj:-60"));
+        assert!(dm_ids.contains("sp_stam:set0"));
+        assert!(dm_ids.contains("sp_stam:modal"));
+    }
+
+    #[test]
+    fn accounts_panel_caps_select_menu_at_25_options() {
+        let us = UserSettings::default_for(42, Locale::En);
+        let mut accs = Vec::new();
+        for i in 1..=30u64 {
+            accs.push(sample_account(
+                i,
+                &format!("100000{:03}", i),
+                &format!("Det{i}"),
+                i == 29,
+            ));
+        }
+        let (_, emb, comps) = build_accounts_panel(&accs, &us, None);
+        assert_eq!(emb["title"], "Det29 (100000029)");
+        let opts = comps[0]["components"][0]["options"].as_array().unwrap();
+        assert_eq!(opts.len(), 25);
+        assert!(opts
+            .iter()
+            .any(|o| o["value"] == "29" && o["default"] == true));
     }
 }

@@ -50,6 +50,12 @@ const X_SYNDICATION_BASE_URL: &str =
     "https://syndication.twitter.com/srv/timeline-profile/screen-name";
 const FXTWITTER_API_BASE_URL: &str = "https://api.fxtwitter.com";
 
+const MAX_SCRAPE_BODY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB hard cap per HTTP scrape response
+const MAX_QUORUM_CANDIDATES: usize = 256;
+const QUORUM_CANDIDATE_MAX_AGE_HOURS: i64 = 48;
+const MAX_SUSPECT_EXPIRED_CODES: usize = 256;
+const MAX_X_USER_ID_CACHE: usize = 128;
+
 // Sorted uppercase false-positive denylist for O(log N) binary_search lookup.
 const DENYLIST: &[&str] = &[
     "ABOUT",
@@ -2042,12 +2048,84 @@ fn should_expand_long_tweet(tweet: &XTweet) -> bool {
     looks_truncated && has_code_announcement_context(&tweet.text)
 }
 
-fn should_mark_expired_by_consensus(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpiryDecision {
+    KeepActive,
+    SuspectExpired,
+    PruneImmediately,
+}
+
+fn is_official_expiry_source(src_lower: &str) -> bool {
+    src_lower.starts_with("official:")
+        || src_lower == "x:@silverpalace_en"
+        || src_lower.starts_with("seed:")
+}
+
+/// Evaluate whether a code flagged expired should be pruned immediately or queued for active Elementa verification.
+///
+/// - Hard `expires_at <= now` or official sources (`official:*`, `x:@silverpalace_en`, `seed:*`) prune immediately.
+/// - Already-active codes in the store are NEVER dropped on a single blog/tracker claim:
+///   they require `exp_cnt >= 2 && act_cnt == 0` for immediate pruning; otherwise they are queued
+///   as `SuspectExpired` so `BotEngine` probes Elementa `/gift/exchange` before removing them.
+/// - Brand-new dead codes (not currently active in store) are stored inactive when `exp_cnt >= 1 && act_cnt == 0`
+///   so expired sections on blogs never import dead codes as active.
+fn evaluate_expiry_policy(
+    currently_active_in_store: bool,
     active_count: usize,
     expired_count: usize,
     authoritative_expired: bool,
-) -> bool {
-    authoritative_expired || expired_count >= 2 || (expired_count >= 1 && active_count < 2)
+) -> ExpiryDecision {
+    if authoritative_expired {
+        return ExpiryDecision::PruneImmediately;
+    }
+    if currently_active_in_store {
+        if expired_count >= 2 && active_count == 0 {
+            ExpiryDecision::PruneImmediately
+        } else if expired_count >= 1 {
+            ExpiryDecision::SuspectExpired
+        } else {
+            ExpiryDecision::KeepActive
+        }
+    } else if (expired_count >= 1 && active_count == 0)
+        || (expired_count >= 2 && active_count < 2)
+    {
+        ExpiryDecision::PruneImmediately
+    } else {
+        ExpiryDecision::KeepActive
+    }
+}
+
+/// Read an HTTP response body incrementally up to `max_bytes` so malformed huge pages cannot spike RAM.
+async fn read_response_text_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if let Some(content_len) = resp.content_length() {
+        if content_len > max_bytes as u64 {
+            return Err(format!(
+                "Response body exceeds limit ({content_len} > {max_bytes} bytes)"
+            ));
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes).min(262_144))
+        .unwrap_or(16_384);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed reading response chunk: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("Response body exceeded limit ({max_bytes} bytes)"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(s),
+        Err(e) => Ok(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2146,9 +2224,49 @@ fn is_directly_trusted(item: &GiftCode) -> bool {
 struct QuorumState {
     candidate_sources: HashMap<String, HashSet<String>>,
     candidate_codes: HashMap<String, GiftCode>,
+    suspect_expired_codes: HashSet<String>,
     last_poll_at: Option<DateTime<Utc>>,
     x_user_ids: HashMap<String, String>,
     syndication_cooldown_until: Option<DateTime<Utc>>,
+}
+
+impl QuorumState {
+    fn prune_candidates(&mut self, now: DateTime<Utc>) {
+        let cutoff = now - chrono::Duration::hours(QUORUM_CANDIDATE_MAX_AGE_HOURS);
+
+        let stale_keys: Vec<String> = self
+            .candidate_codes
+            .iter()
+            .filter(|(_, code)| code.discovered_at < cutoff)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in stale_keys {
+            self.candidate_codes.remove(&k);
+            self.candidate_sources.remove(&k);
+        }
+        self.candidate_sources
+            .retain(|k, _| self.candidate_codes.contains_key(k));
+
+        if self.candidate_codes.len() > MAX_QUORUM_CANDIDATES {
+            let mut by_age: Vec<(String, DateTime<Utc>)> = self
+                .candidate_codes
+                .iter()
+                .map(|(k, c)| (k.clone(), c.discovered_at))
+                .collect();
+            by_age.sort_by_key(|(_, ts)| *ts);
+            let excess = by_age.len() - MAX_QUORUM_CANDIDATES;
+            for (k, _) in by_age.into_iter().take(excess) {
+                self.candidate_codes.remove(&k);
+                self.candidate_sources.remove(&k);
+            }
+        }
+    }
+
+    fn record_suspect_expired(&mut self, code: String) {
+        if self.suspect_expired_codes.len() < MAX_SUSPECT_EXPIRED_CODES {
+            self.suspect_expired_codes.insert(code);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2184,6 +2302,7 @@ impl CodeCollector {
             state: Arc::new(Mutex::new(QuorumState {
                 candidate_sources: HashMap::new(),
                 candidate_codes: HashMap::new(),
+                suspect_expired_codes: HashSet::new(),
                 last_poll_at: None,
                 x_user_ids: HashMap::new(),
                 syndication_cooldown_until: None,
@@ -2195,7 +2314,16 @@ impl CodeCollector {
         self.state.lock().await.last_poll_at
     }
 
-    async fn fetch_watched(&self, url: &str, is_json: bool) -> Option<String> {
+    /// Drain active codes flagged as potentially expired by non-official sources so
+    /// `BotEngine` can actively probe Elementa `/gift/exchange` before pruning them.
+    pub async fn take_suspect_expired_codes(&self) -> Vec<String> {
+        let mut guard = self.state.lock().await;
+        let mut codes: Vec<String> = guard.suspect_expired_codes.drain().collect();
+        codes.sort();
+        codes
+    }
+
+    async fn fetch_watched(&self, url: &str, is_json: bool) -> (Option<String>, Option<SourceWatchState>) {
         let prev = self.store.get_source_watch_state(url).await;
         let mut req = self
             .http
@@ -2216,9 +2344,9 @@ impl CodeCollector {
             Ok(r) => r,
             Err(e) => {
                 let err = e.to_string();
-                let _ = self
-                    .store
-                    .upsert_source_watch_state(SourceWatchState {
+                return (
+                    None,
+                    Some(SourceWatchState {
                         url: url.to_string(),
                         etag: None,
                         last_modified: None,
@@ -2227,9 +2355,8 @@ impl CodeCollector {
                         last_checked_at: Some(now),
                         last_changed_at: None,
                         last_error: Some(err),
-                    })
-                    .await;
-                return None;
+                    }),
+                );
             }
         };
 
@@ -2246,9 +2373,9 @@ impl CodeCollector {
             .map(String::from);
 
         if status == 304 {
-            let _ = self
-                .store
-                .upsert_source_watch_state(SourceWatchState {
+            return (
+                None,
+                Some(SourceWatchState {
                     url: url.to_string(),
                     etag,
                     last_modified: last_mod,
@@ -2257,9 +2384,8 @@ impl CodeCollector {
                     last_checked_at: Some(now),
                     last_changed_at: None,
                     last_error: None,
-                })
-                .await;
-            return None;
+                }),
+            );
         }
 
         if status >= 400 {
@@ -2267,9 +2393,9 @@ impl CodeCollector {
             if prev.as_ref().and_then(|p| p.last_status) != Some(status) {
                 tracing::warn!("Watched source returned {err} for {url}; skipping.");
             }
-            let _ = self
-                .store
-                .upsert_source_watch_state(SourceWatchState {
+            return (
+                None,
+                Some(SourceWatchState {
                     url: url.to_string(),
                     etag: None,
                     last_modified: None,
@@ -2278,12 +2404,30 @@ impl CodeCollector {
                     last_checked_at: Some(now),
                     last_changed_at: None,
                     last_error: Some(err),
-                })
-                .await;
-            return None;
+                }),
+            );
         }
 
-        let text = resp.text().await.ok()?;
+        let text = match read_response_text_limited(resp, MAX_SCRAPE_BODY_BYTES).await {
+            Ok(t) => t,
+            Err(err) => {
+                tracing::warn!("Watched source body error for {url}: {err}");
+                return (
+                    None,
+                    Some(SourceWatchState {
+                        url: url.to_string(),
+                        etag: None,
+                        last_modified: None,
+                        content_hash: None,
+                        last_status: Some(status),
+                        last_checked_at: Some(now),
+                        last_changed_at: None,
+                        last_error: Some(err),
+                    }),
+                );
+            }
+        };
+
         let hash = if is_json {
             stable_json_hash(&text)
         } else {
@@ -2295,44 +2439,42 @@ impl CodeCollector {
             .map(|old| old != hash)
             .unwrap_or(true);
 
-        let _ = self
-            .store
-            .upsert_source_watch_state(SourceWatchState {
-                url: url.to_string(),
-                etag,
-                last_modified: last_mod,
-                content_hash: Some(hash),
-                last_status: Some(status),
-                last_checked_at: Some(now),
-                last_changed_at: if changed { Some(now) } else { None },
-                last_error: None,
-            })
-            .await;
+        let watch_state = SourceWatchState {
+            url: url.to_string(),
+            etag,
+            last_modified: last_mod,
+            content_hash: Some(hash),
+            last_status: Some(status),
+            last_checked_at: Some(now),
+            last_changed_at: if changed { Some(now) } else { None },
+            last_error: None,
+        };
 
         if changed {
-            Some(text)
+            (Some(text), Some(watch_state))
         } else {
             drop(text);
-            None
+            (None, Some(watch_state))
         }
     }
 
-    async fn fetch_official_news(&self) -> Vec<GiftCode> {
+    async fn fetch_official_news(&self) -> (Vec<GiftCode>, Option<SourceWatchState>) {
         let url = format!("{OFFICIAL_NEWS_LIST_URL}?lang=en-us&page=1&size=10");
-        let Some(text) = self.fetch_watched(&url, true).await else {
-            return Vec::new();
+        let (maybe_text, watch_state) = self.fetch_watched(&url, true).await;
+        let Some(text) = maybe_text else {
+            return (Vec::new(), watch_state);
         };
         let val = serde_json::from_str::<Value>(&text);
         drop(text);
         let Ok(val) = val else {
-            return Vec::new();
+            return (Vec::new(), watch_state);
         };
         let Some(items) = val
             .get("data")
             .and_then(|d| d.get("list"))
             .and_then(|l| l.as_array())
         else {
-            return Vec::new();
+            return (Vec::new(), watch_state);
         };
 
         let ctx_re = contextual_code_re();
@@ -2416,17 +2558,18 @@ impl CodeCollector {
                 }
             }
         }
-        found.into_values().collect()
+        (found.into_values().collect(), watch_state)
     }
 
-    async fn fetch_json_feed(&self, url: &str) -> Vec<GiftCode> {
-        let Some(text) = self.fetch_watched(url, true).await else {
-            return Vec::new();
+    async fn fetch_json_feed(&self, url: &str) -> (Vec<GiftCode>, Option<SourceWatchState>) {
+        let (maybe_text, watch_state) = self.fetch_watched(url, true).await;
+        let Some(text) = maybe_text else {
+            return (Vec::new(), watch_state);
         };
         let val = serde_json::from_str::<Value>(&text);
         drop(text);
         let Ok(val) = val else {
-            return Vec::new();
+            return (Vec::new(), watch_state);
         };
         let arr = val
             .as_array()
@@ -2482,7 +2625,7 @@ impl CodeCollector {
                 }
             }
         }
-        out
+        (out, watch_state)
     }
 
     // --- X (Twitter) 3-Tier Read-Only Fetcher ---
@@ -2517,7 +2660,11 @@ impl CodeCollector {
                     .and_then(|s| s.as_str())
                     .ok_or_else(|| "X API user not found".to_string())?
                     .to_string();
-                self.state.lock().await.x_user_ids.insert(key, id.clone());
+                let mut guard = self.state.lock().await;
+                if guard.x_user_ids.len() >= MAX_X_USER_ID_CACHE {
+                    guard.x_user_ids.clear();
+                }
+                guard.x_user_ids.insert(key, id.clone());
                 id
             }
         };
@@ -2590,7 +2737,7 @@ impl CodeCollector {
         handle: &str,
         watch_url: &str,
         prev: Option<&SourceWatchState>,
-    ) -> Option<Result<Option<Vec<XTweet>>, String>> {
+    ) -> Option<Result<(Option<Vec<XTweet>>, Option<SourceWatchState>), String>> {
         if self.x_watch.rss_mirrors.is_empty() {
             return None;
         }
@@ -2642,9 +2789,9 @@ impl CodeCollector {
                 .map(String::from);
 
             if status == 304 {
-                let _ = self
-                    .store
-                    .upsert_source_watch_state(SourceWatchState {
+                return Some(Ok((
+                    None,
+                    Some(SourceWatchState {
                         url: watch_url.to_string(),
                         etag,
                         last_modified: last_mod,
@@ -2653,9 +2800,8 @@ impl CodeCollector {
                         last_checked_at: Some(now),
                         last_changed_at: None,
                         last_error: None,
-                    })
-                    .await;
-                return Some(Ok(None));
+                    }),
+                )));
             }
 
             if status >= 400 {
@@ -2663,7 +2809,7 @@ impl CodeCollector {
                 continue;
             }
 
-            let body = match resp.text().await {
+            let body = match read_response_text_limited(resp, MAX_SCRAPE_BODY_BYTES).await {
                 Ok(b) => b,
                 Err(e) => {
                     last_err = format!("RSS mirror read error: {e}");
@@ -2692,20 +2838,17 @@ impl CodeCollector {
                 .and_then(|p| p.content_hash.as_deref())
                 .map(|old| old != hash)
                 .unwrap_or(true);
-            let _ = self
-                .store
-                .upsert_source_watch_state(SourceWatchState {
-                    url: watch_url.to_string(),
-                    etag,
-                    last_modified: last_mod,
-                    content_hash: Some(hash),
-                    last_status: Some(status),
-                    last_checked_at: Some(now),
-                    last_changed_at: if changed { Some(now) } else { None },
-                    last_error: None,
-                })
-                .await;
-            return Some(Ok(if changed { Some(tweets) } else { None }));
+            let watch_state = SourceWatchState {
+                url: watch_url.to_string(),
+                etag,
+                last_modified: last_mod,
+                content_hash: Some(hash),
+                last_status: Some(status),
+                last_checked_at: Some(now),
+                last_changed_at: if changed { Some(now) } else { None },
+                last_error: None,
+            };
+            return Some(Ok((if changed { Some(tweets) } else { None }, Some(watch_state))));
         }
 
         Some(Err(if last_err.is_empty() {
@@ -2761,14 +2904,20 @@ impl CodeCollector {
         handle: &str,
         watch_url: &str,
         prev: Option<&SourceWatchState>,
-    ) -> Result<Option<Vec<XTweet>>, String> {
+    ) -> Result<
+        (Option<Vec<XTweet>>, Option<SourceWatchState>),
+        Box<(String, Option<SourceWatchState>)>,
+    > {
         let now = Utc::now();
         {
             let guard = self.state.lock().await;
             if let Some(until) = guard.syndication_cooldown_until {
                 if now < until {
                     let secs = (until - now).num_seconds().max(1);
-                    return Err(format!("X syndication rate-limit cooldown ({secs}s left)"));
+                    return Err(Box::new((
+                        format!("X syndication rate-limit cooldown ({secs}s left)"),
+                        None,
+                    )));
                 }
             }
         }
@@ -2782,7 +2931,7 @@ impl CodeCollector {
             .timeout(Duration::from_secs(15))
             .send()
             .await
-            .map_err(|e| format!("X syndication request failed: {e}"))?;
+            .map_err(|e| Box::new((format!("X syndication request failed: {e}"), None)))?;
 
         let status = resp.status().as_u16();
         let rl_remaining = resp
@@ -2800,32 +2949,50 @@ impl CodeCollector {
         if status == 429 || rl_remaining == Some(0) {
             let fallback_until = now + chrono::Duration::seconds(120);
             let until = rl_reset
-                .map(|r| r.clamp(now + chrono::Duration::seconds(60), now + chrono::Duration::seconds(900)))
+                .map(|r| {
+                    r.clamp(
+                        now + chrono::Duration::seconds(60),
+                        now + chrono::Duration::seconds(900),
+                    )
+                })
                 .unwrap_or(fallback_until);
             self.state.lock().await.syndication_cooldown_until = Some(until);
             if status == 429 {
-                let _ = self
-                    .store
-                    .upsert_source_watch_state(SourceWatchState {
-                        url: watch_url.to_string(),
-                        etag: None,
-                        last_modified: None,
-                        content_hash: None,
-                        last_status: Some(429),
-                        last_checked_at: Some(now),
-                        last_changed_at: None,
-                        last_error: Some("HTTP 429 (X syndication rate limit)".to_string()),
-                    })
-                    .await;
-                return Err("HTTP 429 (X syndication rate limit)".to_string());
+                let err = "HTTP 429 (X syndication rate limit)".to_string();
+                let ws = SourceWatchState {
+                    url: watch_url.to_string(),
+                    etag: None,
+                    last_modified: None,
+                    content_hash: None,
+                    last_status: Some(429),
+                    last_checked_at: Some(now),
+                    last_changed_at: None,
+                    last_error: Some(err.clone()),
+                };
+                return Err(Box::new((err, Some(ws))));
             }
         }
 
         if status >= 400 {
             let err = format!("HTTP {status}");
-            let _ = self
-                .store
-                .upsert_source_watch_state(SourceWatchState {
+            let ws = SourceWatchState {
+                url: watch_url.to_string(),
+                etag: None,
+                last_modified: None,
+                content_hash: None,
+                last_status: Some(status),
+                last_checked_at: Some(now),
+                last_changed_at: None,
+                last_error: Some(err.clone()),
+            };
+            return Err(Box::new((err, Some(ws))));
+        }
+
+        let html = read_response_text_limited(resp, MAX_SCRAPE_BODY_BYTES)
+            .await
+            .map_err(|e| {
+                let err = format!("X syndication body read failed: {e}");
+                let ws = SourceWatchState {
                     url: watch_url.to_string(),
                     etag: None,
                     last_modified: None,
@@ -2834,35 +3001,26 @@ impl CodeCollector {
                     last_checked_at: Some(now),
                     last_changed_at: None,
                     last_error: Some(err.clone()),
-                })
-                .await;
-            return Err(err);
-        }
-
-        let html = resp
-            .text()
-            .await
-            .map_err(|e| format!("X syndication body read failed: {e}"))?;
+                };
+                Box::new((err, Some(ws)))
+            })?;
         let parsed = parse_syndication_html(&html);
         drop(html);
-        let (has_results, mut tweets) = parsed?;
+        let (has_results, mut tweets) = parsed.map_err(|e| Box::new((e, None)))?;
 
         if !has_results || tweets.is_empty() {
             let note = "No public timeline entries (handle missing, private, or empty)".to_string();
-            let _ = self
-                .store
-                .upsert_source_watch_state(SourceWatchState {
-                    url: watch_url.to_string(),
-                    etag: None,
-                    last_modified: None,
-                    content_hash: None,
-                    last_status: Some(status),
-                    last_checked_at: Some(now),
-                    last_changed_at: None,
-                    last_error: Some(note),
-                })
-                .await;
-            return Ok(None);
+            let ws = SourceWatchState {
+                url: watch_url.to_string(),
+                etag: None,
+                last_modified: None,
+                content_hash: None,
+                last_status: Some(status),
+                last_checked_at: Some(now),
+                last_changed_at: None,
+                last_error: Some(note),
+            };
+            return Ok((None, Some(ws)));
         }
 
         // Tier 3b: expand up to 3 truncated code/gift Note Tweets via api.fxtwitter.com
@@ -2882,24 +3040,21 @@ impl CodeCollector {
             .and_then(|p| p.content_hash.as_deref())
             .map(|old| old != hash)
             .unwrap_or(true);
-        let _ = self
-            .store
-            .upsert_source_watch_state(SourceWatchState {
-                url: watch_url.to_string(),
-                etag: None,
-                last_modified: None,
-                content_hash: Some(hash),
-                last_status: Some(status),
-                last_checked_at: Some(now),
-                last_changed_at: if changed { Some(now) } else { None },
-                last_error: None,
-            })
-            .await;
+        let ws = SourceWatchState {
+            url: watch_url.to_string(),
+            etag: None,
+            last_modified: None,
+            content_hash: Some(hash),
+            last_status: Some(status),
+            last_checked_at: Some(now),
+            last_changed_at: if changed { Some(now) } else { None },
+            last_error: None,
+        };
 
-        Ok(if changed { Some(tweets) } else { None })
+        Ok((if changed { Some(tweets) } else { None }, Some(ws)))
     }
 
-    async fn fetch_x_handle(&self, handle: &str) -> Vec<GiftCode> {
+    async fn fetch_x_handle(&self, handle: &str) -> (Vec<GiftCode>, Option<SourceWatchState>) {
         let watch_url = format!("https://x.com/{handle}");
         let prev = self.store.get_source_watch_state(&watch_url).await;
         let now = Utc::now();
@@ -2914,26 +3069,24 @@ impl CodeCollector {
                         .and_then(|p| p.content_hash.as_deref())
                         .map(|old| old != hash)
                         .unwrap_or(true);
-                    let _ = self
-                        .store
-                        .upsert_source_watch_state(SourceWatchState {
-                            url: watch_url.clone(),
-                            etag: None,
-                            last_modified: None,
-                            content_hash: Some(hash),
-                            last_status: Some(200),
-                            last_checked_at: Some(now),
-                            last_changed_at: if changed { Some(now) } else { None },
-                            last_error: None,
-                        })
-                        .await;
+                    let ws = SourceWatchState {
+                        url: watch_url.clone(),
+                        etag: None,
+                        last_modified: None,
+                        content_hash: Some(hash),
+                        last_status: Some(200),
+                        last_checked_at: Some(now),
+                        last_changed_at: if changed { Some(now) } else { None },
+                        last_error: None,
+                    };
                     if !changed {
-                        return Vec::new();
+                        return (Vec::new(), Some(ws));
                     }
-                    return tweets
+                    let codes = tweets
                         .iter()
                         .flat_map(|t| parse_x_tweet_codes(t, handle))
                         .collect();
+                    return (codes, Some(ws));
                 }
                 Err(err) => {
                     tracing::warn!("X API v2 failed for @{handle} ({err}); trying fallback.");
@@ -2947,15 +3100,18 @@ impl CodeCollector {
             .await
         {
             match rss_outcome {
-                Ok(Some(tweets)) => {
-                    return tweets
+                Ok((Some(tweets), ws)) => {
+                    let codes = tweets
                         .iter()
                         .flat_map(|t| parse_x_tweet_codes(t, handle))
                         .collect();
+                    return (codes, ws);
                 }
-                Ok(None) => return Vec::new(),
+                Ok((None, ws)) => return (Vec::new(), ws),
                 Err(err) => {
-                    tracing::warn!("X RSS mirror fallback failed for @{handle} ({err}); trying syndication.");
+                    tracing::warn!(
+                        "X RSS mirror fallback failed for @{handle} ({err}); trying syndication."
+                    );
                 }
             }
         }
@@ -2965,29 +3121,30 @@ impl CodeCollector {
             .fetch_x_via_syndication(handle, &watch_url, prev.as_ref())
             .await
         {
-            Ok(Some(tweets)) => tweets
-                .iter()
-                .flat_map(|t| parse_x_tweet_codes(t, handle))
-                .collect(),
-            Ok(None) => Vec::new(),
-            Err(err) => {
+            Ok((Some(tweets), ws)) => {
+                let codes = tweets
+                    .iter()
+                    .flat_map(|t| parse_x_tweet_codes(t, handle))
+                    .collect();
+                (codes, ws)
+            }
+            Ok((None, ws)) => (Vec::new(), ws),
+            Err(boxed) => {
+                let (err, maybe_ws) = *boxed;
                 if prev.as_ref().and_then(|p| p.last_error.as_deref()) != Some(err.as_str()) {
                     tracing::warn!("X source @{handle} skipped: {err}");
                 }
-                let _ = self
-                    .store
-                    .upsert_source_watch_state(SourceWatchState {
-                        url: watch_url,
-                        etag: None,
-                        last_modified: None,
-                        content_hash: None,
-                        last_status: None,
-                        last_checked_at: Some(now),
-                        last_changed_at: None,
-                        last_error: Some(err),
-                    })
-                    .await;
-                Vec::new()
+                let ws = maybe_ws.unwrap_or(SourceWatchState {
+                    url: watch_url,
+                    etag: None,
+                    last_modified: None,
+                    content_hash: None,
+                    last_status: None,
+                    last_checked_at: Some(now),
+                    last_changed_at: None,
+                    last_error: Some(err),
+                });
+                (Vec::new(), Some(ws))
             }
         }
     }
@@ -3006,7 +3163,7 @@ impl CodeCollector {
             };
             item.code = code.clone();
 
-            // Treat past expires_at deadlines as authoritatively expired immediately.
+            // Hard time deadline is always immediately authoritative.
             if item.expires_at.is_some_and(|exp| exp <= now) {
                 item.is_active = false;
                 authoritative_expired.insert(code.clone());
@@ -3015,9 +3172,9 @@ impl CodeCollector {
             let src_key = item.source.to_ascii_lowercase();
             if is_directly_trusted(&item) {
                 cycle_trusted.insert(code.clone());
-                if !item.is_active {
-                    authoritative_expired.insert(code.clone());
-                }
+            }
+            if !item.is_active && is_official_expiry_source(&src_key) {
+                authoritative_expired.insert(code.clone());
             }
 
             if item.is_active {
@@ -3038,7 +3195,9 @@ impl CodeCollector {
                     if item.rewards.len() > e.rewards.len() {
                         e.rewards = item.rewards.clone();
                     }
-                    if (!item.is_active && item.verified) || (!e.is_active && e.verified) {
+                    if (!item.is_active && is_official_expiry_source(&item.source.to_ascii_lowercase()))
+                        || (!e.is_active && is_official_expiry_source(&e.source.to_ascii_lowercase()))
+                    {
                         e.is_active = false;
                     }
                     if item.verified {
@@ -3058,27 +3217,58 @@ impl CodeCollector {
         let mut qstate = self.state.lock().await;
 
         for (code_key, mut candidate) in merged {
+            let existing = self.store.get_code(&code_key).await;
+            let currently_active = existing.as_ref().is_some_and(|e| e.is_active);
             let act_cnt = active_sources.get(&code_key).map_or(0, HashSet::len);
             let exp_cnt = expired_sources.get(&code_key).map_or(0, HashSet::len);
             let auth_exp = authoritative_expired.contains(&code_key);
 
-            if should_mark_expired_by_consensus(act_cnt, exp_cnt, auth_exp) {
-                candidate.is_active = false;
-                if candidate.expired_reason.is_none() {
-                    candidate.expired_reason = Some(
+            match evaluate_expiry_policy(currently_active, act_cnt, exp_cnt, auth_exp) {
+                ExpiryDecision::PruneImmediately => {
+                    candidate.is_active = false;
+                    qstate.candidate_sources.remove(&code_key);
+                    qstate.candidate_codes.remove(&code_key);
+                    qstate.suspect_expired_codes.remove(&code_key);
+
+                    let reason = candidate.expired_reason.clone().unwrap_or_else(|| {
                         if candidate.expires_at.is_some_and(|exp| exp <= now) {
                             "Past expires_at deadline".to_string()
+                        } else if exp_cnt >= 2 {
+                            "Marked expired by 2+ watched sources".to_string()
                         } else {
                             "Marked expired by watched source".to_string()
-                        },
+                        }
+                    });
+                    if currently_active {
+                        let _ = self
+                            .store
+                            .mark_code_expired_with_reason(&code_key, &reason)
+                            .await;
+                        tracing::info!("Auto-pruned expired code '{code_key}': {reason}");
+                    } else if existing.is_none() {
+                        candidate.expired_reason = Some(reason);
+                        let _ = self.store.upsert_code(candidate, false).await;
+                    }
+                    continue;
+                }
+                ExpiryDecision::SuspectExpired => {
+                    // Do NOT drop an already-active code on a single non-official blog claim.
+                    // Queue it so BotEngine probes Elementa /gift/exchange before removing it.
+                    qstate.record_suspect_expired(code_key.clone());
+                    tracing::info!(
+                        "Flagged active code '{}' as suspect-expired (exp_sources={}, act_sources={}); awaiting Elementa verification.",
+                        code_key,
+                        exp_cnt,
+                        act_cnt
                     );
+                    continue;
+                }
+                ExpiryDecision::KeepActive => {
+                    candidate.is_active = true;
                 }
             }
 
-            if candidate.is_active
-                && !cycle_trusted.contains(&code_key)
-                && self.min_confirmations > 1
-            {
+            if !cycle_trusted.contains(&code_key) && self.min_confirmations > 1 {
                 let q = &mut *qstate;
                 let seen = q.candidate_sources.entry(code_key.clone()).or_default();
                 if let Some(srcs) = active_sources.get(&code_key) {
@@ -3087,6 +3277,10 @@ impl CodeCollector {
                 if let Some(prev_cand) = q.candidate_codes.get(&code_key) {
                     if prev_cand.rewards.len() > candidate.rewards.len() {
                         candidate.rewards = prev_cand.rewards.clone();
+                    }
+                    // Preserve original discovery time so perpetually unconfirmed noise ages out at 48h.
+                    if prev_cand.discovered_at < candidate.discovered_at {
+                        candidate.discovered_at = prev_cand.discovered_at;
                     }
                 }
                 q.candidate_codes
@@ -3111,28 +3305,6 @@ impl CodeCollector {
                 candidate.source = format!("multi:{}", hosts.join("+"));
                 q.candidate_sources.remove(&code_key);
                 q.candidate_codes.remove(&code_key);
-            } else if !candidate.is_active {
-                qstate.candidate_sources.remove(&code_key);
-                qstate.candidate_codes.remove(&code_key);
-            }
-
-            if !candidate.is_active {
-                let reason = candidate
-                    .expired_reason
-                    .clone()
-                    .unwrap_or_else(|| "Marked expired by watched source".to_string());
-                if let Some(existing) = self.store.get_code(&code_key).await {
-                    if existing.is_active {
-                        let _ = self
-                            .store
-                            .mark_code_expired_with_reason(&code_key, &reason)
-                            .await;
-                        tracing::info!("Auto-pruned expired code '{code_key}': {reason}");
-                    }
-                } else {
-                    let _ = self.store.upsert_code(candidate, false).await;
-                }
-                continue;
             }
 
             // Never reactivate an already-expired code from a stale blog (reactivate = false).
@@ -3146,6 +3318,7 @@ impl CodeCollector {
             }
         }
 
+        qstate.prune_candidates(now);
         qstate.last_poll_at = Some(Utc::now());
         drop(qstate);
         newly_discovered
@@ -3201,19 +3374,21 @@ impl CodeCollector {
         // Fetch official news, web trackers, JSON feeds, and X handles concurrently.
         let news_fut = self.fetch_official_news();
         let web_futs = web_urls.iter().map(|u| async move {
-            match self.fetch_watched(u, false).await {
+            let (maybe_html, ws) = self.fetch_watched(u, false).await;
+            let codes = match maybe_html {
                 Some(html) => {
                     let parsed = parse_html_codes(&html, u);
                     drop(html);
                     parsed
                 }
                 None => Vec::new(),
-            }
+            };
+            (codes, ws)
         });
         let json_futs = json_urls.iter().map(|u| self.fetch_json_feed(u));
         let x_futs = x_handles.iter().map(|h| self.fetch_x_handle(h));
 
-        let (news_res, web_res, json_res, x_res) = futures_util::future::join4(
+        let ((news_codes, news_ws), web_res, json_res, x_res) = futures_util::future::join4(
             news_fut,
             futures_util::future::join_all(web_futs),
             futures_util::future::join_all(json_futs),
@@ -3221,15 +3396,33 @@ impl CodeCollector {
         )
         .await;
 
-        raw_items.extend(news_res);
-        for batch in web_res {
-            raw_items.extend(batch);
+        let mut watch_batch: Vec<SourceWatchState> = Vec::new();
+        raw_items.extend(news_codes);
+        if let Some(ws) = news_ws {
+            watch_batch.push(ws);
         }
-        for batch in json_res {
-            raw_items.extend(batch);
+        for (codes, ws) in web_res {
+            raw_items.extend(codes);
+            if let Some(s) = ws {
+                watch_batch.push(s);
+            }
         }
-        for batch in x_res {
-            raw_items.extend(batch);
+        for (codes, ws) in json_res {
+            raw_items.extend(codes);
+            if let Some(s) = ws {
+                watch_batch.push(s);
+            }
+        }
+        for (codes, ws) in x_res {
+            raw_items.extend(codes);
+            if let Some(s) = ws {
+                watch_batch.push(s);
+            }
+        }
+
+        // Persist all watched source states in ONE atomic disk write per poll cycle.
+        if !watch_batch.is_empty() {
+            let _ = self.store.upsert_source_watch_states_batch(watch_batch).await;
         }
 
         let newly_discovered = self.apply_collected_items(raw_items).await;
@@ -3602,11 +3795,33 @@ mod tests {
     }
 
     #[test]
-    fn expired_code_consensus_prunes_stale_codes_and_prevents_reactivation() {
-        assert!(should_mark_expired_by_consensus(3, 1, true));
-        assert!(should_mark_expired_by_consensus(3, 2, false));
-        assert!(should_mark_expired_by_consensus(1, 1, false));
-        assert!(!should_mark_expired_by_consensus(2, 1, false));
+    fn expired_code_verified_policy_protects_active_codes_and_blocks_dead_imports() {
+        // Pure policy matrix
+        assert_eq!(
+            evaluate_expiry_policy(true, 1, 1, true),
+            ExpiryDecision::PruneImmediately
+        );
+        assert_eq!(
+            evaluate_expiry_policy(true, 0, 2, false),
+            ExpiryDecision::PruneImmediately
+        );
+        assert_eq!(
+            evaluate_expiry_policy(true, 0, 1, false),
+            ExpiryDecision::SuspectExpired
+        );
+        assert_eq!(
+            evaluate_expiry_policy(true, 1, 1, false),
+            ExpiryDecision::SuspectExpired
+        );
+        assert_eq!(
+            evaluate_expiry_policy(true, 1, 2, false),
+            ExpiryDecision::SuspectExpired
+        );
+        // Brand-new dead code from a single blog's Expired section never imports as active
+        assert_eq!(
+            evaluate_expiry_policy(false, 0, 1, false),
+            ExpiryDecision::PruneImmediately
+        );
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3619,21 +3834,23 @@ mod tests {
             ));
             let store = Store::open(&tmp_path, Locale::Vi).await.unwrap();
 
-            // Seed an initially active code in store.
-            store
-                .upsert_code(
-                    GiftCode {
-                        code: "OLDLAUNCH77".to_string(),
-                        rewards: "Ounces x20,000".to_string(),
-                        source: "multi:a+b".to_string(),
-                        is_active: true,
-                        verified: true,
-                        ..GiftCode::default()
-                    },
-                    true,
-                )
-                .await
-                .unwrap();
+            // Seed two initially active codes in store.
+            for code_name in ["ACTIVEONEBLOG", "ACTIVETWOBLOG", "DEADLINEPAST1"] {
+                store
+                    .upsert_code(
+                        GiftCode {
+                            code: code_name.to_string(),
+                            rewards: "Ounces x20,000".to_string(),
+                            source: "multi:a+b".to_string(),
+                            is_active: true,
+                            verified: true,
+                            ..GiftCode::default()
+                        },
+                        true,
+                    )
+                    .await
+                    .unwrap();
+            }
 
             let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
             let http = reqwest::Client::builder().build().unwrap();
@@ -3651,34 +3868,79 @@ mod tests {
                 String::new(),
             );
 
-            // Cycle 1: watched source moves OLDLAUNCH77 to Expired (only 1 stale blog still lists active)
+            // Cycle 1:
+            // - ACTIVEONEBLOG flagged expired by ONLY 1 blog -> stays active & queued in suspect_expired_codes
+            // - ACTIVETWOBLOG flagged expired by 2 independent blogs (0 active) -> pruned immediately
+            // - DEADLINEPAST1 has expires_at <= now -> pruned immediately
+            // - BRANDNEWDEAD1 is NOT in store and listed under Expired on 1 blog -> stored inactive, never active
+            let past_dt = Utc::now() - chrono::Duration::hours(2);
             let batch = vec![
                 GiftCode {
-                    code: "OLDLAUNCH77".to_string(),
+                    code: "ACTIVEONEBLOG".to_string(),
                     source: "web:gamesradar.com".to_string(),
                     is_active: false,
                     ..GiftCode::default()
                 },
                 GiftCode {
-                    code: "OLDLAUNCH77".to_string(),
+                    code: "ACTIVETWOBLOG".to_string(),
+                    source: "web:gamesradar.com".to_string(),
+                    is_active: false,
+                    ..GiftCode::default()
+                },
+                GiftCode {
+                    code: "ACTIVETWOBLOG".to_string(),
+                    source: "web:silverpalacetracker.com".to_string(),
+                    is_active: false,
+                    ..GiftCode::default()
+                },
+                GiftCode {
+                    code: "DEADLINEPAST1".to_string(),
                     source: "web:pocketgamer.com".to_string(),
                     is_active: true,
+                    expires_at: Some(past_dt),
+                    ..GiftCode::default()
+                },
+                GiftCode {
+                    code: "BRANDNEWDEAD1".to_string(),
+                    source: "web:gamesradar.com".to_string(),
+                    is_active: false,
                     ..GiftCode::default()
                 },
             ];
             let newly = collector.apply_collected_items(batch).await;
             assert!(newly.is_empty());
 
-            let stored = store.get_code("OLDLAUNCH77").await.unwrap();
-            assert!(!stored.is_active);
+            // 1 blog alone did NOT kill ACTIVEONEBLOG; it queued it for Elementa probing
+            let one_blog = store.get_code("ACTIVEONEBLOG").await.unwrap();
+            assert!(one_blog.is_active);
+            let suspects = collector.take_suspect_expired_codes().await;
+            assert_eq!(suspects, vec!["ACTIVEONEBLOG".to_string()]);
+            // Drained on take
+            assert!(collector.take_suspect_expired_codes().await.is_empty());
+
+            // 2 blogs (0 active) pruned ACTIVETWOBLOG immediately
+            let two_blog = store.get_code("ACTIVETWOBLOG").await.unwrap();
+            assert!(!two_blog.is_active);
             assert_eq!(
-                stored.expired_reason.as_deref(),
-                Some("Marked expired by watched source")
+                two_blog.expired_reason.as_deref(),
+                Some("Marked expired by 2+ watched sources")
             );
 
-            // Cycle 2: stale blog alone MUST NOT reactivate the already-expired code
+            // Hard expires_at <= now pruned DEADLINEPAST1 immediately
+            let past_row = store.get_code("DEADLINEPAST1").await.unwrap();
+            assert!(!past_row.is_active);
+            assert_eq!(
+                past_row.expired_reason.as_deref(),
+                Some("Past expires_at deadline")
+            );
+
+            // Brand-new dead code from 1 blog was persisted as inactive (never active)
+            let new_dead = store.get_code("BRANDNEWDEAD1").await.unwrap();
+            assert!(!new_dead.is_active);
+
+            // Cycle 2: stale blog alone MUST NOT reactivate an already-expired code
             let stale_batch = vec![GiftCode {
-                code: "OLDLAUNCH77".to_string(),
+                code: "ACTIVETWOBLOG".to_string(),
                 source: "web:pocketgamer.com".to_string(),
                 is_active: true,
                 verified: true,
@@ -3686,10 +3948,132 @@ mod tests {
             }];
             let newly2 = collector.apply_collected_items(stale_batch).await;
             assert!(newly2.is_empty());
-            let stored_after = store.get_code("OLDLAUNCH77").await.unwrap();
+            let stored_after = store.get_code("ACTIVETWOBLOG").await.unwrap();
             assert!(!stored_after.is_active);
 
             let _ = tokio::fs::remove_file(&tmp_path).await;
         });
+    }
+
+    #[test]
+    fn quorum_state_caps_candidates_at_256_and_evicts_stale_48h() {
+        let now = Utc::now();
+        let mut q = QuorumState {
+            candidate_sources: HashMap::new(),
+            candidate_codes: HashMap::new(),
+            suspect_expired_codes: HashSet::new(),
+            last_poll_at: None,
+            x_user_ids: HashMap::new(),
+            syndication_cooldown_until: None,
+        };
+
+        // Insert 1 stale entry older than 48h
+        q.candidate_codes.insert(
+            "STALE48H".to_string(),
+            GiftCode {
+                code: "STALE48H".to_string(),
+                discovered_at: now - chrono::Duration::hours(49),
+                ..GiftCode::default()
+            },
+        );
+        q.candidate_sources
+            .insert("STALE48H".to_string(), HashSet::from(["web:a".to_string()]));
+
+        // Insert 270 fresh entries with monotonically increasing timestamps
+        for idx in 0..270i64 {
+            let code = format!("CAND{idx:04}");
+            q.candidate_codes.insert(
+                code.clone(),
+                GiftCode {
+                    code: code.clone(),
+                    discovered_at: now - chrono::Duration::minutes(300 - idx),
+                    ..GiftCode::default()
+                },
+            );
+            q.candidate_sources
+                .insert(code, HashSet::from(["web:a".to_string()]));
+        }
+
+        q.prune_candidates(now);
+        assert!(!q.candidate_codes.contains_key("STALE48H"));
+        assert!(!q.candidate_sources.contains_key("STALE48H"));
+        assert_eq!(q.candidate_codes.len(), MAX_QUORUM_CANDIDATES);
+        assert_eq!(q.candidate_sources.len(), MAX_QUORUM_CANDIDATES);
+        // Oldest 14 fresh entries (0..14) evicted, newest retained
+        assert!(!q.candidate_codes.contains_key("CAND0000"));
+        assert!(!q.candidate_codes.contains_key("CAND0013"));
+        assert!(q.candidate_codes.contains_key("CAND0014"));
+        assert!(q.candidate_codes.contains_key("CAND0269"));
+    }
+
+    #[test]
+    fn read_response_text_limited_enforces_byte_cap() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            // Serve 3 responses: (1) 128-byte body, (2) 2048-byte chunked body, (3) huge Content-Length
+            for idx in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf);
+                let resp = match idx {
+                    0 => {
+                        let body = "A".repeat(128);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    1 => {
+                        let body = "B".repeat(2048);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                            body.len(),
+                            body
+                        )
+                    }
+                    _ => {
+                        let body = "C".repeat(1024);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                };
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+            let client = reqwest::Client::builder().build().unwrap();
+            let url = format!("http://{addr}/");
+
+            // 1. Under limit -> Ok
+            let r1 = client.get(&url).send().await.unwrap();
+            let text = read_response_text_limited(r1, 512).await.unwrap();
+            assert_eq!(text.len(), 128);
+
+            // 2. Chunked body over limit -> Err without buffering unboundedly
+            let r2 = client.get(&url).send().await.unwrap();
+            let err2 = read_response_text_limited(r2, 512).await.unwrap_err();
+            assert!(err2.contains("exceeded limit"), "unexpected error: {err2}");
+
+            // 3. Content-Length pre-check over limit -> Err immediately
+            let r3 = client.get(&url).send().await.unwrap();
+            let err3 = read_response_text_limited(r3, 512).await.unwrap_err();
+            assert!(err3.contains("exceeds limit"), "unexpected error: {err3}");
+        });
+        let _ = server.join();
     }
 }

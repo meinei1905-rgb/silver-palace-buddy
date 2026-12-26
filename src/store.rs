@@ -14,7 +14,8 @@ use crate::crypto::generate_session_token;
 use crate::models::{
     normalize_gift_code, normalize_server, normalize_server_scope, ConnectSession, CustomSource,
     GameAccount, GiftCode, GuildConfig, Locale, RedeemStatus, RedemptionRecord, SourceWatchState,
-    UserSettings, WebhookSubscription,
+    StaminaTracker, UserSettings, WebhookSubscription, VITALITY_CAP, VITALITY_MAX_STORED,
+    VITALITY_REGEN_SECS,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -49,6 +50,8 @@ pub struct StoreData {
     pub last_keepalive_sent_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub blocked_users: HashSet<u64>,
+    #[serde(default)]
+    pub stamina_trackers: HashMap<u64, StaminaTracker>,
 }
 
 fn default_next_id() -> u64 {
@@ -56,9 +59,36 @@ fn default_next_id() -> u64 {
 }
 
 const MAX_HISTORY_PER_ACCOUNT: usize = 500;
+const MAX_OPEN_CONNECT_SESSIONS_PER_USER: usize = 5;
 
 fn prune_expired_sessions(data: &mut StoreData, now: DateTime<Utc>) {
     data.connect_sessions.retain(|_, s| s.expires_at > now);
+}
+
+fn apply_source_watch_state(data: &mut StoreData, state: SourceWatchState) {
+    let entry = data
+        .source_watch_state
+        .entry(state.url.clone())
+        .or_insert_with(|| state.clone());
+    if state.etag.is_some() {
+        entry.etag = state.etag;
+    }
+    if state.last_modified.is_some() {
+        entry.last_modified = state.last_modified;
+    }
+    if state.content_hash.is_some() {
+        entry.content_hash = state.content_hash;
+    }
+    if state.last_status.is_some() {
+        entry.last_status = state.last_status;
+    }
+    if state.last_checked_at.is_some() {
+        entry.last_checked_at = state.last_checked_at;
+    }
+    if state.last_changed_at.is_some() {
+        entry.last_changed_at = state.last_changed_at;
+    }
+    entry.last_error = state.last_error;
 }
 
 fn prune_account_history(data: &mut StoreData, account_id: u64) {
@@ -906,6 +936,25 @@ impl Store {
             created_at: now,
         };
         let mut guard = self.inner.write().await;
+        prune_expired_sessions(&mut guard, now);
+        // Cap open connect sessions per Discord user to prevent spam bloat.
+        let mut open_for_user: Vec<(DateTime<Utc>, String)> = guard
+            .connect_sessions
+            .values()
+            .filter(|s| {
+                s.discord_user_id == discord_user_id
+                    && s.consumed_at.is_none()
+                    && s.expires_at > now
+            })
+            .map(|s| (s.created_at, s.token.clone()))
+            .collect();
+        if open_for_user.len() >= MAX_OPEN_CONNECT_SESSIONS_PER_USER {
+            open_for_user.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            let evict_count = open_for_user.len() + 1 - MAX_OPEN_CONNECT_SESSIONS_PER_USER;
+            for (_, old_token) in open_for_user.into_iter().take(evict_count) {
+                guard.connect_sessions.remove(&old_token);
+            }
+        }
         guard
             .connect_sessions
             .insert(session.token.clone(), session.clone());
@@ -993,31 +1042,24 @@ impl Store {
         guard.source_watch_state.get(url).cloned()
     }
 
+    #[allow(dead_code)]
     pub async fn upsert_source_watch_state(&self, state: SourceWatchState) -> Result<(), String> {
         let mut guard = self.inner.write().await;
-        let entry = guard
-            .source_watch_state
-            .entry(state.url.clone())
-            .or_insert_with(|| state.clone());
-        if state.etag.is_some() {
-            entry.etag = state.etag;
+        apply_source_watch_state(&mut guard, state);
+        self.save_locked(&mut guard).await
+    }
+
+    pub async fn upsert_source_watch_states_batch(
+        &self,
+        states: Vec<SourceWatchState>,
+    ) -> Result<(), String> {
+        if states.is_empty() {
+            return Ok(());
         }
-        if state.last_modified.is_some() {
-            entry.last_modified = state.last_modified;
+        let mut guard = self.inner.write().await;
+        for state in states {
+            apply_source_watch_state(&mut guard, state);
         }
-        if state.content_hash.is_some() {
-            entry.content_hash = state.content_hash;
-        }
-        if state.last_status.is_some() {
-            entry.last_status = state.last_status;
-        }
-        if state.last_checked_at.is_some() {
-            entry.last_checked_at = state.last_checked_at;
-        }
-        if state.last_changed_at.is_some() {
-            entry.last_changed_at = state.last_changed_at;
-        }
-        entry.last_error = state.last_error;
         self.save_locked(&mut guard).await
     }
 
@@ -1135,6 +1177,159 @@ impl Store {
         let mut guard = self.inner.write().await;
         guard.last_keepalive_sent_at = Some(ts);
         self.save_locked(&mut guard).await
+    }
+
+    // --- Vitality / Stamina Trackers ---
+
+    #[allow(dead_code)]
+    pub async fn get_stamina(&self, discord_user_id: u64) -> Option<StaminaTracker> {
+        let guard = self.inner.read().await;
+        guard.stamina_trackers.get(&discord_user_id).cloned()
+    }
+
+    #[allow(dead_code)]
+    pub async fn set_stamina(
+        &self,
+        discord_user_id: u64,
+        value: u32,
+        threshold: Option<u32>,
+        alert_enabled: Option<bool>,
+    ) -> Result<StaminaTracker, String> {
+        let now = Utc::now();
+        let clamped_val = value.min(VITALITY_MAX_STORED);
+        let mut guard = self.inner.write().await;
+        let existing = guard.stamina_trackers.get(&discord_user_id).cloned();
+        let resolved_threshold = threshold
+            .map(|t| t.clamp(30, VITALITY_CAP))
+            .unwrap_or_else(|| {
+                existing
+                    .as_ref()
+                    .map_or(220, |e| e.alert_threshold.clamp(30, VITALITY_CAP))
+            });
+        let resolved_enabled = alert_enabled
+            .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.alert_enabled));
+
+        let tracker = StaminaTracker {
+            discord_user_id,
+            base_value: clamped_val,
+            synced_at: now,
+            alert_threshold: resolved_threshold,
+            alert_enabled: resolved_enabled,
+            last_alerted_for_sync_at: None,
+            updated_at: now,
+        };
+        guard
+            .stamina_trackers
+            .insert(discord_user_id, tracker.clone());
+        self.save_locked(&mut guard).await?;
+        Ok(tracker)
+    }
+
+    #[allow(dead_code)]
+    pub async fn adjust_stamina(
+        &self,
+        discord_user_id: u64,
+        delta: i32,
+    ) -> Result<Option<StaminaTracker>, String> {
+        let now = Utc::now();
+        let mut guard = self.inner.write().await;
+        let saved = if let Some(entry) = guard.stamina_trackers.get_mut(&discord_user_id) {
+            let old_current = entry.current_value(now);
+            let new_val = (i64::from(old_current) + i64::from(delta))
+                .clamp(0, i64::from(VITALITY_MAX_STORED)) as u32;
+
+            // Preserve fractional 6-minute regeneration tick phase when staying below cap.
+            let new_synced_at = if old_current < VITALITY_CAP && new_val < VITALITY_CAP {
+                let elapsed = now
+                    .signed_duration_since(entry.synced_at)
+                    .num_seconds()
+                    .max(0);
+                let rem = elapsed % VITALITY_REGEN_SECS;
+                now - Duration::seconds(rem)
+            } else {
+                now
+            };
+
+            entry.base_value = new_val;
+            entry.synced_at = new_synced_at;
+            entry.last_alerted_for_sync_at = None;
+            entry.updated_at = now;
+            Some(entry.clone())
+        } else {
+            None
+        };
+        if saved.is_some() {
+            self.save_locked(&mut guard).await?;
+        }
+        Ok(saved)
+    }
+
+    #[allow(dead_code)]
+    pub async fn update_stamina_prefs(
+        &self,
+        discord_user_id: u64,
+        threshold: Option<u32>,
+        alert_enabled: Option<bool>,
+    ) -> Result<Option<StaminaTracker>, String> {
+        let now = Utc::now();
+        let mut guard = self.inner.write().await;
+        let saved = if let Some(entry) = guard.stamina_trackers.get_mut(&discord_user_id) {
+            if let Some(t) = threshold {
+                let clamped = t.clamp(30, VITALITY_CAP);
+                if entry.alert_threshold != clamped {
+                    entry.alert_threshold = clamped;
+                    entry.last_alerted_for_sync_at = None;
+                }
+            }
+            if let Some(enabled) = alert_enabled {
+                entry.alert_enabled = enabled;
+            }
+            entry.updated_at = now;
+            Some(entry.clone())
+        } else {
+            None
+        };
+        if saved.is_some() {
+            self.save_locked(&mut guard).await?;
+        }
+        Ok(saved)
+    }
+
+    #[allow(dead_code)]
+    pub async fn list_due_stamina_alerts(&self, now: DateTime<Utc>) -> Vec<StaminaTracker> {
+        let guard = self.inner.read().await;
+        let mut due: Vec<StaminaTracker> = guard
+            .stamina_trackers
+            .values()
+            .filter(|t| !guard.blocked_users.contains(&t.discord_user_id) && t.should_alert(now))
+            .cloned()
+            .collect();
+        due.sort_by_key(|t| t.discord_user_id);
+        due
+    }
+
+    #[allow(dead_code)]
+    pub async fn mark_stamina_alerted(
+        &self,
+        discord_user_id: u64,
+        synced_at: DateTime<Utc>,
+    ) -> Result<(), String> {
+        let mut guard = self.inner.write().await;
+        let updated = if let Some(entry) = guard.stamina_trackers.get_mut(&discord_user_id) {
+            if entry.synced_at == synced_at {
+                entry.last_alerted_for_sync_at = Some(synced_at);
+                entry.updated_at = Utc::now();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if updated {
+            self.save_locked(&mut guard).await?;
+        }
+        Ok(())
     }
 }
 
@@ -1662,6 +1857,233 @@ mod tests {
             assert!(store.get_connect_session(&s2.token).await.is_none());
             assert_eq!(store.list_accounts(1001).await.len(), 1);
             assert_eq!(store.get_redemption_history(u1_a1.id, 10).await.len(), 1);
+
+            let _ = tokio::fs::remove_file(&path).await;
+        });
+    }
+
+    #[test]
+    fn batch_watch_states_and_connect_session_cap() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let path = temp_store_path("batch_watch_and_cap");
+            let store = Store::open(&path, Locale::Vi).await.unwrap();
+
+            // Empty batch is a clean no-op.
+            store
+                .upsert_source_watch_states_batch(Vec::new())
+                .await
+                .unwrap();
+            assert!(store.list_source_watch_states().await.is_empty());
+
+            let t1 = Utc::now();
+            store
+                .upsert_source_watch_states_batch(vec![
+                    SourceWatchState {
+                        url: "https://a.example/codes".to_string(),
+                        etag: Some("\"v1\"".to_string()),
+                        last_modified: Some("Fri, 25 Dec 2026 00:00:00 GMT".to_string()),
+                        content_hash: Some("hash_a".to_string()),
+                        last_status: Some(200),
+                        last_checked_at: Some(t1),
+                        last_changed_at: Some(t1),
+                        last_error: Some("transient".to_string()),
+                    },
+                    SourceWatchState {
+                        url: "https://b.example/codes".to_string(),
+                        etag: None,
+                        last_modified: None,
+                        content_hash: Some("hash_b".to_string()),
+                        last_status: Some(200),
+                        last_checked_at: Some(t1),
+                        last_changed_at: Some(t1),
+                        last_error: None,
+                    },
+                ])
+                .await
+                .unwrap();
+
+            // Second batch with 304 preserves prior etag/content_hash and clears last_error.
+            let t2 = t1 + Duration::seconds(180);
+            store
+                .upsert_source_watch_states_batch(vec![SourceWatchState {
+                    url: "https://a.example/codes".to_string(),
+                    etag: None,
+                    last_modified: None,
+                    content_hash: None,
+                    last_status: Some(304),
+                    last_checked_at: Some(t2),
+                    last_changed_at: None,
+                    last_error: None,
+                }])
+                .await
+                .unwrap();
+
+            let states = store.list_source_watch_states().await;
+            assert_eq!(states.len(), 2);
+            let st_a = store
+                .get_source_watch_state("https://a.example/codes")
+                .await
+                .unwrap();
+            assert_eq!(st_a.etag.as_deref(), Some("\"v1\""));
+            assert_eq!(st_a.content_hash.as_deref(), Some("hash_a"));
+            assert_eq!(st_a.last_status, Some(304));
+            assert_eq!(st_a.last_checked_at, Some(t2));
+            assert_eq!(st_a.last_changed_at, Some(t1));
+            assert!(st_a.last_error.is_none());
+
+            // Connect session cap: seed 5 sessions with distinct creation timestamps for user 5005,
+            // plus 1 session for user 6006, then create 2 more for user 5005 -> max 5 open remain.
+            let other = store
+                .create_connect_session(6006, "other".to_string(), Locale::En, 900)
+                .await
+                .unwrap();
+            let base = Utc::now() - Duration::seconds(30);
+            {
+                let mut guard = store.inner.write().await;
+                for i in 0..5i64 {
+                    let tok = format!("seed_tok_{i}");
+                    guard.connect_sessions.insert(
+                        tok.clone(),
+                        ConnectSession {
+                            token: tok,
+                            discord_user_id: 5005,
+                            discord_username: "spammer".to_string(),
+                            locale: Locale::Vi,
+                            expires_at: base + Duration::seconds(900 + i),
+                            consumed_at: None,
+                            created_at: base + Duration::seconds(i),
+                        },
+                    );
+                }
+                store.save_locked(&mut guard).await.unwrap();
+            }
+
+            let fresh1 = store
+                .create_connect_session(5005, "spammer".to_string(), Locale::Vi, 900)
+                .await
+                .unwrap();
+            let fresh2 = store
+                .create_connect_session(5005, "spammer".to_string(), Locale::Vi, 900)
+                .await
+                .unwrap();
+
+            // Oldest two seeded sessions (0 and 1) must be evicted; 2, 3, 4 + fresh1 + fresh2 remain.
+            assert!(store.get_connect_session("seed_tok_0").await.is_none());
+            assert!(store.get_connect_session("seed_tok_1").await.is_none());
+            assert!(store.get_connect_session("seed_tok_2").await.is_some());
+            assert!(store.get_connect_session("seed_tok_3").await.is_some());
+            assert!(store.get_connect_session("seed_tok_4").await.is_some());
+            assert!(store.get_connect_session(&fresh1.token).await.is_some());
+            assert!(store.get_connect_session(&fresh2.token).await.is_some());
+            // Other user's session is completely unaffected.
+            assert!(store.get_connect_session(&other.token).await.is_some());
+
+            let _ = tokio::fs::remove_file(&path).await;
+        });
+    }
+
+    #[test]
+    fn stamina_tracker_math_phase_preservation_and_alerts() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 1. Pure math: 171/240 -> 69 * 6m = 414m (6h 54m) to full cap 240.
+            let t0 = DateTime::parse_from_rfc3339("2026-12-26T12:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc);
+            let tracker = StaminaTracker {
+                discord_user_id: 7007,
+                base_value: 171,
+                synced_at: t0,
+                alert_threshold: 220,
+                alert_enabled: true,
+                last_alerted_for_sync_at: None,
+                updated_at: t0,
+            };
+            assert_eq!(tracker.current_value(t0), 171);
+            assert_eq!(tracker.next_point_at(t0), Some(t0 + Duration::seconds(360)));
+            assert_eq!(
+                tracker.full_at(t0),
+                Some(t0 + Duration::minutes(6 * 60 + 54))
+            );
+            assert_eq!(
+                tracker.target_at(220, t0),
+                Some(t0 + Duration::seconds(49 * 360))
+            );
+            assert!(!tracker.should_alert(t0 + Duration::seconds(49 * 360 - 1)));
+            assert!(tracker.should_alert(t0 + Duration::seconds(49 * 360)));
+            // Capped at 240 even after 48 hours.
+            assert_eq!(tracker.current_value(t0 + Duration::hours(48)), VITALITY_CAP);
+            assert_eq!(tracker.full_at(t0 + Duration::hours(48)), None);
+            assert_eq!(tracker.next_point_at(t0 + Duration::hours(48)), None);
+
+            // 2. Over-cap Stabiliser (260): zero natural regen above 240, never alerts.
+            let over_cap = StaminaTracker {
+                base_value: 260,
+                ..tracker.clone()
+            };
+            assert_eq!(over_cap.current_value(t0 + Duration::hours(12)), 260);
+            assert_eq!(over_cap.next_point_at(t0), None);
+            assert_eq!(over_cap.full_at(t0), None);
+            assert!(!over_cap.should_alert(t0 + Duration::hours(12)));
+
+            // 3. Store persistence, fractional phase preservation, once-per-sync & blocked skip.
+            let path = temp_store_path("stamina");
+            let store = Store::open(&path, Locale::Vi).await.unwrap();
+
+            let s1 = store
+                .set_stamina(8008, 100, Some(220), Some(true))
+                .await
+                .unwrap();
+            assert_eq!(s1.base_value, 100);
+            assert_eq!(s1.alert_threshold, 220);
+
+            // Backdate synced_at by 500s (1 full tick + 140s fractional phase) -> live = 101.
+            let before_adj = Utc::now();
+            {
+                let mut guard = store.inner.write().await;
+                let entry = guard.stamina_trackers.get_mut(&8008).unwrap();
+                entry.synced_at = before_adj - Duration::seconds(500);
+                store.save_locked(&mut guard).await.unwrap();
+            }
+            let adjusted = store.adjust_stamina(8008, -30).await.unwrap().unwrap();
+            assert_eq!(adjusted.base_value, 71);
+            // Remaining time to next point should be ~220s (360 - 140), NOT reset to 360s!
+            let secs_to_next = adjusted
+                .next_point_at(Utc::now())
+                .unwrap()
+                .signed_duration_since(Utc::now())
+                .num_seconds();
+            assert!((215..=222).contains(&secs_to_next), "secs_to_next={secs_to_next}");
+
+            // Alert fires once per sync and skips blocked users.
+            let due_time = adjusted.synced_at + Duration::seconds(150 * 360);
+            assert_eq!(store.list_due_stamina_alerts(due_time).await.len(), 1);
+            store.block_user(8008).await.unwrap();
+            assert!(store.list_due_stamina_alerts(due_time).await.is_empty());
+            store.unblock_user(8008).await.unwrap();
+            assert_eq!(store.list_due_stamina_alerts(due_time).await.len(), 1);
+
+            store
+                .mark_stamina_alerted(8008, adjusted.synced_at)
+                .await
+                .unwrap();
+            assert!(store.list_due_stamina_alerts(due_time).await.is_empty());
+
+            // Raising threshold clears last_alerted_for_sync_at so new threshold can fire.
+            let updated_prefs = store
+                .update_stamina_prefs(8008, Some(240), None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(updated_prefs.alert_threshold, 240);
+            assert!(updated_prefs.last_alerted_for_sync_at.is_none());
 
             let _ = tokio::fs::remove_file(&path).await;
         });

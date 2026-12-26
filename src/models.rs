@@ -407,3 +407,81 @@ pub struct WebhookSubscription {
 fn default_discord_kind() -> String {
     "discord".to_string()
 }
+
+pub const VITALITY_CAP: u32 = 240;
+pub const VITALITY_REGEN_SECS: i64 = 360;
+pub const VITALITY_MAX_STORED: u32 = 999;
+
+fn default_vitality_threshold() -> u32 {
+    220
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StaminaTracker {
+    pub discord_user_id: u64,
+    pub base_value: u32,
+    pub synced_at: DateTime<Utc>,
+    #[serde(default = "default_vitality_threshold")]
+    pub alert_threshold: u32,
+    #[serde(default = "default_true")]
+    pub alert_enabled: bool,
+    #[serde(default)]
+    pub last_alerted_for_sync_at: Option<DateTime<Utc>>,
+    #[serde(default = "Utc::now")]
+    pub updated_at: DateTime<Utc>,
+}
+
+impl StaminaTracker {
+    /// Compute live Vitality at `now`. No natural regeneration occurs at or above `VITALITY_CAP`.
+    pub fn current_value(&self, now: DateTime<Utc>) -> u32 {
+        if self.base_value >= VITALITY_CAP {
+            return self.base_value;
+        }
+        let elapsed = now
+            .signed_duration_since(self.synced_at)
+            .num_seconds()
+            .max(0);
+        let gained = (elapsed / VITALITY_REGEN_SECS) as u32;
+        self.base_value.saturating_add(gained).min(VITALITY_CAP)
+    }
+
+    /// Timestamp when the next +1 natural Vitality point regenerates, or `None` if at/above cap.
+    #[allow(dead_code)]
+    pub fn next_point_at(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        if self.current_value(now) >= VITALITY_CAP {
+            return None;
+        }
+        let elapsed = now
+            .signed_duration_since(self.synced_at)
+            .num_seconds()
+            .max(0);
+        let ticks_done = elapsed / VITALITY_REGEN_SECS;
+        Some(self.synced_at + chrono::Duration::seconds((ticks_done + 1) * VITALITY_REGEN_SECS))
+    }
+
+    /// Timestamp when natural regeneration will reach `target` (<= `VITALITY_CAP`), or `None`
+    /// if already reached or unreachable via natural regen (`target > VITALITY_CAP`).
+    #[allow(dead_code)]
+    pub fn target_at(&self, target: u32, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        if target > VITALITY_CAP || self.current_value(now) >= target {
+            return None;
+        }
+        let needed_from_base = i64::from(target.saturating_sub(self.base_value));
+        Some(self.synced_at + chrono::Duration::seconds(needed_from_base * VITALITY_REGEN_SECS))
+    }
+
+    /// Timestamp when Vitality reaches the natural `VITALITY_CAP` (`240`), or `None` if already full.
+    #[allow(dead_code)]
+    pub fn full_at(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.target_at(VITALITY_CAP, now)
+    }
+
+    /// True once per sync when Vitality crosses from below `alert_threshold` to at/above it.
+    pub fn should_alert(&self, now: DateTime<Utc>) -> bool {
+        let threshold = self.alert_threshold.min(VITALITY_CAP);
+        self.alert_enabled
+            && self.last_alerted_for_sync_at != Some(self.synced_at)
+            && self.base_value < threshold
+            && self.current_value(now) >= threshold
+    }
+}

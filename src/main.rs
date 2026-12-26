@@ -15,6 +15,7 @@ mod web;
 
 use std::net::SocketAddr;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::bot::{slash_commands_definition, BotEngine};
 use crate::collector::CodeCollector;
-use crate::config::Settings;
+use crate::config::{compute_next_daily_restart_delay, Settings};
 use crate::crypto::generate_encryption_key;
 use crate::discord_api::{run_gateway, DiscordRest};
 use crate::elementa::ElementaClient;
@@ -112,6 +113,29 @@ fn print_code_check_report(report: &CodeCheckReport) {
     }
 }
 
+#[cfg(unix)]
+fn perform_self_exec() {
+    use std::os::unix::process::CommandExt;
+    use std::path::PathBuf;
+
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/proc/self/exe"));
+    let err = std::process::Command::new(&exe)
+        .args(std::env::args_os().skip(1))
+        .exec();
+    eprintln!(
+        "Daily in-place restart failed to exec '{}': {err}",
+        exe.display()
+    );
+    std::process::exit(1);
+}
+
+#[cfg(not(unix))]
+fn perform_self_exec() {
+    eprintln!(
+        "Daily restart completed graceful shutdown (in-place exec is Unix-only; exiting cleanly)."
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--generate-key") {
@@ -137,10 +161,16 @@ fn main() {
             std::process::exit(1);
         });
 
-    runtime.block_on(async_main(check_codes_once));
+    let should_self_restart = runtime.block_on(async_main(check_codes_once));
+    // Drop runtime explicitly before exec so all threads, sockets, and files are 100% released.
+    drop(runtime);
+
+    if should_self_restart {
+        perform_self_exec();
+    }
 }
 
-async fn async_main(check_codes_once: bool) {
+async fn async_main(check_codes_once: bool) -> bool {
     // Install pure-Rust TLS crypto provider (zero C dependencies for musl static binary).
     let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
 
@@ -202,10 +232,11 @@ async fn async_main(check_codes_once: bool) {
     if check_codes_once {
         let report = engine.run_code_expiry_check(None, true).await;
         print_code_check_report(&report);
-        return;
+        return false;
     }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let restart_requested = Arc::new(AtomicBool::new(false));
 
     // 1. HTTP Server (/health, /dashboard, /connect, /api/v1/*)
     let bind_addr: SocketAddr = format!("{}:{}", settings.codes_api_host, settings.codes_api_port)
@@ -250,7 +281,7 @@ async fn async_main(check_codes_once: bool) {
     let redeem_poll_secs = settings.auto_redeem_poll_seconds;
     let mut poll_shutdown = shutdown_rx.clone();
     let poll_task = tokio::spawn(async move {
-        // Startup pass: collect immediately and redeem any pending active codes.
+        // Startup pass: collect immediately, verify any suspect-expired codes, and auto-redeem.
         let initial_codes = poll_engine.collector.collect().await;
         if !initial_codes.is_empty() {
             let names: Vec<&str> = initial_codes.iter().map(|c| c.code.as_str()).collect();
@@ -259,6 +290,12 @@ async fn async_main(check_codes_once: bool) {
                 names.len(),
                 names.join(", ")
             );
+        }
+        let initial_suspects = poll_engine.collector.take_suspect_expired_codes().await;
+        if !initial_suspects.is_empty() {
+            poll_engine
+                .verify_suspect_expired_codes(initial_suspects)
+                .await;
         }
         poll_engine.run_auto_redeem_cycle().await;
 
@@ -286,6 +323,10 @@ async fn async_main(check_codes_once: bool) {
                             names.join(", ")
                         );
                         poll_engine.trigger_cycle_now();
+                    }
+                    let suspects = poll_engine.collector.take_suspect_expired_codes().await;
+                    if !suspects.is_empty() {
+                        poll_engine.verify_suspect_expired_codes(suspects).await;
                     }
                 }
                 Either::Left((Either::Right(_), _)) => {
@@ -360,6 +401,58 @@ async fn async_main(check_codes_once: bool) {
         None
     };
 
+    // 3c. Clean Daily In-Place Restart (00:00 UTC+7 by default to reset heap/RAM to ~3 MB)
+    let daily_restart_task = if let Some((hh, mm)) = settings.daily_restart_at {
+        let tz = settings.timezone_offset_hours;
+        let mut delay = compute_next_daily_restart_delay(chrono::Utc::now(), hh, mm, tz);
+        // Guard minimum delay >= 60s on startup so booting right around HH:MM:00 never instant-loops.
+        if delay < Duration::from_secs(60) {
+            delay += Duration::from_secs(86_400);
+        }
+        tracing::info!(
+            "Scheduled daily in-place restart at {:02}:{:02} UTC{:+} (in {}s).",
+            hh,
+            mm,
+            tz,
+            delay.as_secs()
+        );
+        let restart_flag = restart_requested.clone();
+        let restart_shutdown_tx = shutdown_tx.clone();
+        let mut restart_shutdown_rx = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            let sleep_fut = pin!(tokio::time::sleep(delay));
+            let shut_fut = pin!(restart_shutdown_rx.changed());
+            if matches!(select(sleep_fut, shut_fut).await, Either::Left(_)) {
+                tracing::info!(
+                    "Daily restart trigger ({:02}:{:02} UTC{:+}) reached; draining tasks for clean in-place restart...",
+                    hh,
+                    mm,
+                    tz
+                );
+                restart_flag.store(true, Ordering::SeqCst);
+                let _ = restart_shutdown_tx.send(true);
+            }
+        }))
+    } else {
+        None
+    };
+
+    // 3d. Lightweight 60-second Vitality / Stamina Alert Tick
+    let stamina_engine = engine.clone();
+    let mut stamina_shutdown = shutdown_rx.clone();
+    let stamina_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            let tick_fut = pin!(tick.tick());
+            let shut_fut = pin!(stamina_shutdown.changed());
+            if matches!(select(tick_fut, shut_fut).await, Either::Right(_)) {
+                break;
+            }
+            stamina_engine.run_stamina_alert_check().await;
+        }
+    });
+
     // 4. Discord Gateway v10 Bot (if token configured)
     let bot_task = if settings.discord_bot_token.is_empty() {
         tracing::warn!("DISCORD_BOT_TOKEN is empty; running in API/Portal-only mode.");
@@ -388,8 +481,13 @@ async fn async_main(check_codes_once: bool) {
         }))
     };
 
-    // Wait for Ctrl+C / SIGTERM (clean zero-corruption shutdown on Wispbyte Restart/Stop)
-    wait_for_shutdown_signal().await;
+    // Wait for Ctrl+C / SIGTERM or scheduled daily restart trigger
+    let mut main_shutdown_rx = shutdown_rx.clone();
+    {
+        let sig_fut = pin!(wait_for_shutdown_signal());
+        let internal_shut = pin!(main_shutdown_rx.changed());
+        let _ = select(sig_fut, internal_shut).await;
+    }
     let _ = shutdown_tx.send(true);
 
     let _ = http_task.await;
@@ -398,8 +496,18 @@ async fn async_main(check_codes_once: bool) {
     if let Some(t) = expiry_task {
         let _ = t.await;
     }
+    if let Some(t) = daily_restart_task {
+        let _ = t.await;
+    }
+    let _ = stamina_task.await;
     if let Some(t) = bot_task {
         let _ = t.await;
     }
-    tracing::info!("Shutdown complete.");
+    let should_restart = restart_requested.load(Ordering::SeqCst);
+    if should_restart {
+        tracing::info!("All tasks drained cleanly; performing in-place self-restart...");
+    } else {
+        tracing::info!("Shutdown complete.");
+    }
+    should_restart
 }

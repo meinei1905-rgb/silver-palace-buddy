@@ -22,12 +22,13 @@ use crate::embeds::{
     build_auth_error_embed, build_code_check_report_embed, build_connect_portal_embed,
     build_history_embed, build_keepalive_reminder_embed, build_link_buttons,
     build_new_codes_alert_embed, build_redemption_results_embed,
-    build_settings_embed_and_components, build_sources_embed, build_status_embed,
+    build_settings_embed_and_components, build_sources_embed, build_stamina_alert_embed,
+    build_stamina_panel, build_status_embed,
 };
 use crate::models::{
     normalize_gift_code, normalize_server, normalize_server_scope, CodeCheckAction,
     CodeCheckEntry, CodeCheckReport, GameAccount, GiftCode, GuildConfig, Locale, RedeemResult,
-    RedeemStatus,
+    RedeemStatus, VITALITY_CAP, VITALITY_MAX_STORED,
 };
 use crate::store::Store;
 
@@ -240,6 +241,34 @@ pub fn slash_commands_definition() -> Value {
                     "options": [
                         { "type": 6, "name": "user", "description": "Target Discord user", "required": true }
                     ]
+                }
+            ]
+        },
+        {
+            "name": "stamina",
+            "description": "Track Silver Palace Vitality (Tinh Lực, 240 cap, 1 per 6m) and DM alerts",
+            "options": [
+                {
+                    "type": 4,
+                    "name": "current",
+                    "description": "Current Vitality / Tinh Lực in-game (e.g. 171)",
+                    "required": false,
+                    "min_value": 0,
+                    "max_value": 999
+                },
+                {
+                    "type": 4,
+                    "name": "alert_at",
+                    "description": "DM alert threshold (default 220)",
+                    "required": false,
+                    "min_value": 30,
+                    "max_value": 240
+                },
+                {
+                    "type": 5,
+                    "name": "alert",
+                    "description": "Enable or disable DM alerts when Vitality reaches threshold",
+                    "required": false
                 }
             ]
         }
@@ -478,6 +507,71 @@ fn build_rename_account_modal_payload(locale: Locale, current_nickname: &str) ->
             }]
         }]
     })
+}
+
+fn build_stamina_set_modal_payload(
+    locale: Locale,
+    current: Option<u32>,
+    threshold: Option<u32>,
+) -> Value {
+    let (title, lbl_curr, ph_curr, lbl_thresh, ph_thresh) = match locale {
+        Locale::En => (
+            "Sync Silver Palace Vitality",
+            "Current Vitality (0 - 999)",
+            "e.g. 171",
+            "DM Alert Threshold (30 - 240, optional)",
+            "220",
+        ),
+        Locale::Vi => (
+            "Cập nhật Tinh Lực Silver Palace",
+            "Tinh Lực hiện tại trong game (0 - 999)",
+            "VD: 171",
+            "Mốc nhắc DM (30 - 240, tùy chọn)",
+            "220",
+        ),
+    };
+    let mut curr_field = json!({
+        "type": 4,
+        "custom_id": "current",
+        "label": lbl_curr,
+        "placeholder": ph_curr,
+        "style": 1,
+        "required": true,
+        "max_length": 4
+    });
+    if let Some(v) = current {
+        curr_field["value"] = Value::String(v.to_string());
+    }
+    let mut thresh_field = json!({
+        "type": 4,
+        "custom_id": "alert_at",
+        "label": lbl_thresh,
+        "placeholder": ph_thresh,
+        "style": 1,
+        "required": false,
+        "max_length": 4
+    });
+    if let Some(t) = threshold {
+        thresh_field["value"] = Value::String(t.to_string());
+    }
+    json!({
+        "custom_id": "sp_modal:stamina_set",
+        "title": title,
+        "components": [
+            { "type": 1, "components": [curr_field] },
+            { "type": 1, "components": [thresh_field] }
+        ]
+    })
+}
+
+fn next_stamina_threshold(current: u32) -> u32 {
+    match current {
+        180 => 200,
+        200 => 220,
+        220 => 240,
+        240 => 180,
+        _ => 220,
+    }
 }
 
 #[derive(Clone)]
@@ -1017,6 +1111,26 @@ impl BotEngine {
                                         )
                                         .await;
                                     let _ = self.store.touch_code_checked(code, check_ts).await;
+                                    let probe_settings =
+                                        self.store.get_user_settings(acc.discord_user_id).await;
+                                    if probe_settings.dm_notifications {
+                                        let mut dm_res = res;
+                                        if dm_res.rewards.is_empty() {
+                                            if let Some(stored) = self.store.get_code(code).await {
+                                                dm_res.rewards = stored.rewards;
+                                            }
+                                        }
+                                        let dm_embed = build_redemption_results_embed(
+                                            &acc,
+                                            &[dm_res],
+                                            probe_settings.locale,
+                                            true,
+                                        );
+                                        let _ = self
+                                            .discord
+                                            .send_dm(acc.discord_user_id, dm_embed, None)
+                                            .await;
+                                    }
                                     entries.push(CodeCheckEntry {
                                         code: code.clone(),
                                         action: CodeCheckAction::KeptActive,
@@ -1108,6 +1222,68 @@ impl BotEngine {
             skipped,
             checked_at: Utc::now(),
             entries,
+        }
+    }
+
+    /// Actively probe suspect-expired codes flagged by a single non-official source.
+    /// Only removes a code if Elementa returns Expired (-14/-16) or InvalidCode (-13);
+    /// keeps AlreadyRedeemed (-19) and ConditionUnmet (-15) active.
+    pub async fn verify_suspect_expired_codes(&self, codes: Vec<String>) {
+        let mut seen = HashSet::with_capacity(codes.len());
+        let mut candidates = Vec::new();
+        for raw in codes {
+            if let Some(norm) = normalize_gift_code(&raw) {
+                if seen.insert(norm.clone())
+                    && self.store.get_code(&norm).await.is_some_and(|c| c.is_active)
+                {
+                    candidates.push(norm);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        for code in candidates {
+            let report = self.run_code_expiry_check(Some(&code), false).await;
+            if report.removed > 0 {
+                tracing::info!("Verified suspect code `{code}` as expired/invalid via Elementa.");
+            } else if report.kept_active > 0 {
+                tracing::info!(
+                    "Suspect code `{code}` verified still active by Elementa; kept active."
+                );
+            }
+        }
+    }
+
+    /// Periodic 60-second Vitality / Stamina DM alert dispatcher.
+    /// Marks each due tracker alerted unconditionally after attempting delivery so closed DMs never loop.
+    pub async fn run_stamina_alert_check(&self) {
+        let now = Utc::now();
+        let due = self.store.list_due_stamina_alerts(now).await;
+        for tracker in due {
+            let us = self.store.get_user_settings(tracker.discord_user_id).await;
+            let default_acc = self
+                .store
+                .list_accounts(tracker.discord_user_id)
+                .await
+                .into_iter()
+                .next();
+            let (embed, comps) =
+                build_stamina_alert_embed(&tracker, default_acc.as_ref(), now, us.locale);
+            if let Err(e) = self
+                .discord
+                .send_dm(tracker.discord_user_id, embed, Some(comps))
+                .await
+            {
+                tracing::debug!(
+                    "Could not deliver Vitality alert DM to user {}: {e}",
+                    tracker.discord_user_id
+                );
+            }
+            let _ = self
+                .store
+                .mark_stamina_alerted(tracker.discord_user_id, tracker.synced_at)
+                .await;
         }
     }
 
@@ -1279,6 +1455,13 @@ impl BotEngine {
         let accounts = self.store.list_accounts(user_id).await;
         let last_poll = self.collector.last_poll_at().await;
         build_accounts_panel(&accounts, &us, last_poll)
+    }
+
+    async fn render_stamina_panel_for_user(&self, user_id: u64) -> (Value, Value) {
+        let us = self.store.get_user_settings(user_id).await;
+        let tracker = self.store.get_stamina(user_id).await;
+        let default_acc = self.store.list_accounts(user_id).await.into_iter().next();
+        build_stamina_panel(tracker.as_ref(), default_acc.as_ref(), Utc::now(), us.locale)
     }
 
     pub async fn handle_interaction(&self, payload: Value) {
@@ -1712,6 +1895,44 @@ impl BotEngine {
                             return;
                         }
                         let (embed, comps) = build_settings_embed_and_components(&us);
+                        let _ = self
+                            .discord
+                            .respond_ephemeral_embed(id, token, embed, Some(comps))
+                            .await;
+                    }
+                    "stamina" => {
+                        if self.reject_if_blocked(id, token, user_id, us.locale).await {
+                            return;
+                        }
+                        let current_opt = get_opt_u64(&opts, "current").map(|v| v as u32);
+                        let alert_at_opt = get_opt_u64(&opts, "alert_at").map(|v| v as u32);
+                        let alert_opt = get_opt_bool(&opts, "alert");
+                        if let Some(curr) = current_opt {
+                            if let Err(e) = self
+                                .store
+                                .set_stamina(user_id, curr, alert_at_opt, alert_opt)
+                                .await
+                            {
+                                let _ = self
+                                    .discord
+                                    .respond_ephemeral_text(id, token, &format!("❌ {e}"))
+                                    .await;
+                                return;
+                            }
+                        } else if alert_at_opt.is_some() || alert_opt.is_some() {
+                            if let Err(e) = self
+                                .store
+                                .update_stamina_prefs(user_id, alert_at_opt, alert_opt)
+                                .await
+                            {
+                                let _ = self
+                                    .discord
+                                    .respond_ephemeral_text(id, token, &format!("❌ {e}"))
+                                    .await;
+                                return;
+                            }
+                        }
+                        let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
                         let _ = self
                             .discord
                             .respond_ephemeral_embed(id, token, embed, Some(comps))
@@ -2316,6 +2537,7 @@ impl BotEngine {
                     .unwrap_or("");
 
                 if (cid.starts_with("sp_acc:")
+                    || cid.starts_with("sp_stam:")
                     || cid == "sp_buddy:new_code_redeem_now"
                     || cid.starts_with("sp_settings:"))
                     && self.reject_if_blocked(id, token, user_id, us.locale).await
@@ -2487,8 +2709,71 @@ impl BotEngine {
                             }
                         }
                     }
+                    "sp_stam:modal" => {
+                        let existing = self.store.get_stamina(user_id).await;
+                        let now = Utc::now();
+                        let curr_prefill = existing.as_ref().map(|t| t.current_value(now));
+                        let thresh_prefill = existing.as_ref().map(|t| t.alert_threshold);
+                        let modal = build_stamina_set_modal_payload(
+                            us.locale,
+                            curr_prefill,
+                            thresh_prefill,
+                        );
+                        let _ = self.discord.show_modal(id, token, modal).await;
+                    }
+                    "sp_stam:set0" => {
+                        let _ = self.store.set_stamina(user_id, 0, None, None).await;
+                        let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
+                        let _ = self
+                            .discord
+                            .update_message_embed(id, token, embed, comps)
+                            .await;
+                    }
+                    "sp_stam:refresh" => {
+                        let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
+                        let _ = self
+                            .discord
+                            .update_message_embed(id, token, embed, comps)
+                            .await;
+                    }
+                    "sp_stam:toggle" => {
+                        if let Some(tr) = self.store.get_stamina(user_id).await {
+                            let _ = self
+                                .store
+                                .update_stamina_prefs(user_id, None, Some(!tr.alert_enabled))
+                                .await;
+                        }
+                        let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
+                        let _ = self
+                            .discord
+                            .update_message_embed(id, token, embed, comps)
+                            .await;
+                    }
+                    "sp_stam:cycle_thresh" => {
+                        if let Some(tr) = self.store.get_stamina(user_id).await {
+                            let next = next_stamina_threshold(tr.alert_threshold);
+                            let _ = self
+                                .store
+                                .update_stamina_prefs(user_id, Some(next), None)
+                                .await;
+                        }
+                        let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
+                        let _ = self
+                            .discord
+                            .update_message_embed(id, token, embed, comps)
+                            .await;
+                    }
                     _ => {
-                        if let Some(rest) = cid.strip_prefix("sp_admin:users:") {
+                        if let Some(delta_str) = cid.strip_prefix("sp_stam:adj:") {
+                            if let Ok(delta) = delta_str.parse::<i32>() {
+                                let _ = self.store.adjust_stamina(user_id, delta).await;
+                            }
+                            let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
+                            let _ = self
+                                .discord
+                                .update_message_embed(id, token, embed, comps)
+                                .await;
+                        } else if let Some(rest) = cid.strip_prefix("sp_admin:users:") {
                             if !self.settings.is_admin(user_id) {
                                 let _ = self
                                     .discord
@@ -2605,7 +2890,9 @@ impl BotEngine {
                     .and_then(|d| d.get("custom_id"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if (cid == "sp_modal:add_account" || cid == "sp_modal:rename_account")
+                if (cid == "sp_modal:add_account"
+                    || cid == "sp_modal:rename_account"
+                    || cid == "sp_modal:stamina_set")
                     && self.reject_if_blocked(id, token, user_id, us.locale).await
                 {
                     return;
@@ -2726,6 +3013,79 @@ impl BotEngine {
                             .respond_ephemeral_text(id, token, "No linked account found.")
                             .await;
                     }
+                } else if cid == "sp_modal:stamina_set" {
+                    let fields = extract_modal_fields(&payload);
+                    let raw_curr = fields.get("current").map_or("", String::as_str);
+                    let Ok(curr_val) = raw_curr.parse::<u32>() else {
+                        let msg = match us.locale {
+                            Locale::En => {
+                                format!("❌ Enter a valid Vitality number between 0 and {VITALITY_MAX_STORED}.")
+                            }
+                            Locale::Vi => {
+                                format!("❌ Vui lòng nhập số Tinh Lực hợp lệ từ 0 đến {VITALITY_MAX_STORED}.")
+                            }
+                        };
+                        let _ = self.discord.respond_ephemeral_text(id, token, &msg).await;
+                        return;
+                    };
+                    if curr_val > VITALITY_MAX_STORED {
+                        let msg = match us.locale {
+                            Locale::En => {
+                                format!("❌ Vitality must be between 0 and {VITALITY_MAX_STORED}.")
+                            }
+                            Locale::Vi => {
+                                format!("❌ Tinh Lực phải nằm trong khoảng 0 đến {VITALITY_MAX_STORED}.")
+                            }
+                        };
+                        let _ = self.discord.respond_ephemeral_text(id, token, &msg).await;
+                        return;
+                    }
+                    let thresh_opt = match fields
+                        .get("alert_at")
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        None => None,
+                        Some(raw_t) => match raw_t.parse::<u32>() {
+                            Ok(t) if (30..=VITALITY_CAP).contains(&t) => Some(t),
+                            _ => {
+                                let msg = match us.locale {
+                                    Locale::En => format!(
+                                        "❌ Alert threshold must be a number between 30 and {VITALITY_CAP}."
+                                    ),
+                                    Locale::Vi => format!(
+                                        "❌ Mốc nhắc DM phải là số từ 30 đến {VITALITY_CAP}."
+                                    ),
+                                };
+                                let _ = self.discord.respond_ephemeral_text(id, token, &msg).await;
+                                return;
+                            }
+                        },
+                    };
+                    if let Err(e) = self
+                        .store
+                        .set_stamina(user_id, curr_val, thresh_opt, None)
+                        .await
+                    {
+                        let _ = self
+                            .discord
+                            .respond_ephemeral_text(id, token, &format!("❌ {e}"))
+                            .await;
+                        return;
+                    }
+                    let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
+                    if self
+                        .discord
+                        .update_message_embed(id, token, embed.clone(), comps.clone())
+                        .await
+                        .is_err()
+                    {
+                        let _ = self
+                            .discord
+                            .respond_ephemeral_embed(id, token, embed, Some(comps))
+                            .await;
+                    }
                 }
             }
             _ => {}
@@ -2770,7 +3130,7 @@ mod tests {
     fn slash_commands_include_admin_suite() {
         let defs = slash_commands_definition();
         let arr = defs.as_array().unwrap();
-        assert_eq!(arr.len(), 10);
+        assert_eq!(arr.len(), 11);
         let admin = arr
             .iter()
             .find(|c| c.get("name").and_then(Value::as_str) == Some("admin"))
@@ -2783,6 +3143,18 @@ mod tests {
             .filter_map(|o| o.get("name").and_then(Value::as_str))
             .collect();
         assert_eq!(subs, vec!["users", "add", "remove", "unblock"]);
+
+        let stamina = arr
+            .iter()
+            .find(|c| c.get("name").and_then(Value::as_str) == Some("stamina"))
+            .expect("missing /stamina command");
+        let stam_opts: Vec<&str> = stamina["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(stam_opts, vec!["current", "alert_at", "alert"]);
     }
 
     #[test]
