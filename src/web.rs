@@ -593,17 +593,31 @@ async fn passport_send_otp_handler(
                 .into_response()
         }
         PassportOutcome::CaptchaRequired(ch) => captcha_required_json(ch, &ctx),
-        PassportOutcome::Error { code, message } => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "code": code,
-                "detail": message,
-                "udid": ctx.udid,
-                "session_id": ctx.session_id,
-            })),
-        )
-            .into_response(),
+        PassportOutcome::Error { code, message } => {
+            tracing::warn!(
+                "Elementa Passport send-otp error: code={code:?} msg={message}"
+            );
+            let detail = if code != Some(41) {
+                let hint = match session.locale {
+                    Locale::Vi => " (Lưu ý: Elementa Global hiện mặc định tắt đăng nhập OTP — hãy chuyển sang 'Email & Mật khẩu'.)",
+                    Locale::En => " (Note: Elementa Global currently disables OTP login by default — switch to 'Email & Password'.)",
+                };
+                format!("{message}{hint}")
+            } else {
+                message
+            };
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "code": code,
+                    "detail": detail,
+                    "udid": ctx.udid,
+                    "session_id": ctx.session_id,
+                })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -818,6 +832,9 @@ async fn passport_login_handler(
         PassportOutcome::Ok(ps) => ps,
         PassportOutcome::CaptchaRequired(ch) => return captcha_required_json(ch, &ctx),
         PassportOutcome::Error { code, message } => {
+            tracing::warn!(
+                "Elementa Passport login error: mode={mode_norm} code={code:?} msg={message}"
+            );
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
@@ -2903,10 +2920,10 @@ fn render_connect_html(
             "Đăng nhập",
             "Nhân vật",
             "Hoàn tất",
-            "Đăng nhập Email (OTP / Mật khẩu)",
+            "Đăng nhập Email & Mật khẩu",
             "Google / Apple / Bookmarklet",
-            "Mã OTP Gmail — Khuyên dùng",
-            "Email & Mật khẩu",
+            "Mã OTP (nếu máy chủ mở)",
+            "Email & Mật khẩu — Khuyên dùng",
             "Email Elementa Passport",
             "Mã xác nhận 6 số (OTP)",
             "Gửi mã OTP",
@@ -2941,10 +2958,10 @@ fn render_connect_html(
             "Sign In",
             "Character",
             "Complete",
-            "Email Login (OTP / Password)",
+            "Email & Password Login",
             "Google / Apple / Bookmarklet",
-            "Email OTP — Recommended",
-            "Email & Password",
+            "Email OTP (if enabled)",
+            "Email & Password — Recommended",
             "Elementa Passport Email",
             "6-Digit Verification Code (OTP)",
             "Send OTP",
@@ -3013,8 +3030,8 @@ fn render_connect_html(
       <!-- TAB 1: DIRECT ELEMENTA PASSPORT -->
       <div id="pane-passport">
         <div class="sub-pills">
-          <button type="button" class="sub-pill active" id="mode-otp">{pill_otp}</button>
-          <button type="button" class="sub-pill" id="mode-pwd">{pill_pwd}</button>
+          <button type="button" class="sub-pill active" id="mode-pwd">{pill_pwd}</button>
+          <button type="button" class="sub-pill" id="mode-otp">{pill_otp}</button>
         </div>
 
         <form id="passport-form" novalidate>
@@ -3023,7 +3040,7 @@ fn render_connect_html(
             <input type="email" id="p-email" autocomplete="email" placeholder="you@gmail.com" required>
           </div>
 
-          <div class="field" id="otp-row">
+          <div class="field hidden" id="otp-row">
             <label for="p-otp">{otp_lbl}</label>
             <div class="input-group">
               <input type="text" id="p-otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="123456">
@@ -3031,7 +3048,7 @@ fn render_connect_html(
             </div>
           </div>
 
-          <div class="field hidden" id="pwd-row">
+          <div class="field" id="pwd-row">
             <label for="p-pwd">{pwd_lbl}</label>
             <input type="password" id="p-pwd" autocomplete="current-password" maxlength="32" placeholder="••••••••">
           </div>
@@ -3251,7 +3268,7 @@ fn render_connect_html(
   const T = CFG.i18n;
   const $ = (id) => document.getElementById(id);
 
-  let loginMode = "otp";
+  let loginMode = "password";
   let flowUdid = null;
   let flowSessionId = null;
   let otpCooldown = 0;
@@ -3350,10 +3367,43 @@ fn render_connect_html(
     const fallbackBtn = {{ label: T.switchOauth, onClick: () => switchTab("oauth") }};
 
     try {{
-      if (vtype === "tianyuIntl" || vtype === "tianyu") {{
+      if (vtype === "tianyuIntl") {{
         await loadExternalScript(data.script_url);
         if (typeof window.TencentCaptcha !== "function") throw new Error("missing_tc");
+        if (!document.getElementById("__sp_tc_global_style")) {{
+          const st = document.createElement("style");
+          st.id = "__sp_tc_global_style";
+          st.textContent = ".tencent-captcha-dy__warp .tencent-captcha-dy__header-close{{display:block !important;top:16px !important;right:16px !important;z-index:10 !important;width:24px !important;height:24px !important;opacity:1 !important;}}";
+          document.head.appendChild(st);
+        }}
+        let tcBox = document.getElementById("__sp_tc_global_box");
+        if (tcBox) tcBox.remove();
+        tcBox = document.createElement("div");
+        tcBox.id = "__sp_tc_global_box";
+        tcBox.style.cssText = "position:fixed;top:80px;left:50%;transform:translateX(-50%);z-index:99999;";
+        document.body.appendChild(tcBox);
+        const cleanupTcBox = () => {{
+          const el = document.getElementById("__sp_tc_global_box");
+          if (el) el.remove();
+        }};
         const appId = data.app_id || "189907502";
+        const tc = new window.TencentCaptcha(tcBox, appId, (res) => {{
+          cleanupTcBox();
+          if (res && res.ret === 0 && res.ticket && res.randstr) {{
+            hideAlert("passport-feedback");
+            onSolved({{ verifier_type: vtype, ticket: res.ticket, randStr: res.randstr }});
+          }} else if (res && res.ret === 2) {{
+            showAlert("passport-feedback", "warn", T.captchaCancel);
+          }} else {{
+            const extra = res ? (" [code=" + (res.errorCode || res.ret || "?") + (res.errorMessage ? (": " + res.errorMessage) : "") + "]") : "";
+            showAlert("passport-feedback", "err", T.captchaFallback + extra, fallbackBtn);
+          }}
+        }}, {{ userLanguage: "en" }});
+        tc.show();
+      }} else if (vtype === "tianyu") {{
+        await loadExternalScript(data.script_url);
+        if (typeof window.TencentCaptcha !== "function") throw new Error("missing_tc");
+        const appId = data.app_id || "192591142";
         const tc = new window.TencentCaptcha(appId, (res) => {{
           if (res && res.ret === 0 && res.ticket && res.randstr) {{
             hideAlert("passport-feedback");
@@ -3361,9 +3411,10 @@ fn render_connect_html(
           }} else if (res && res.ret === 2) {{
             showAlert("passport-feedback", "warn", T.captchaCancel);
           }} else {{
-            showAlert("passport-feedback", "err", T.captchaFallback, fallbackBtn);
+            const extra = res ? (" [code=" + (res.errorCode || res.ret || "?") + (res.errorMessage ? (": " + res.errorMessage) : "") + "]") : "";
+            showAlert("passport-feedback", "err", T.captchaFallback + extra, fallbackBtn);
           }}
-        }}, {{ userLanguage: vtype === "tianyu" ? "zh-cn" : "en" }});
+        }}, {{ userLanguage: "zh-cn" }});
         tc.show();
       }} else if (vtype === "google" && data.site_key) {{
         await loadExternalScript(data.script_url);
@@ -3381,8 +3432,9 @@ fn render_connect_html(
                 onSolved({{ verifier_type: "google", token: tok }});
               }}
             }});
-          }} catch (_) {{
-            showAlert("passport-feedback", "err", T.captchaFallback, fallbackBtn);
+          }} catch (err) {{
+            const extra = (err && err.message) ? (" [" + err.message + "]") : "";
+            showAlert("passport-feedback", "err", T.captchaFallback + extra, fallbackBtn);
           }}
         }};
         if (window.grecaptcha && window.grecaptcha.ready) {{
@@ -3394,8 +3446,11 @@ fn render_connect_html(
       }} else {{
         showAlert("passport-feedback", "err", T.captchaFallback, fallbackBtn);
       }}
-    }} catch (_) {{
-      showAlert("passport-feedback", "err", T.captchaFallback, fallbackBtn);
+    }} catch (err) {{
+      const el = document.getElementById("__sp_tc_global_box");
+      if (el) el.remove();
+      const extra = (err && err.message) ? (" [" + err.message + "]") : "";
+      showAlert("passport-feedback", "err", T.captchaFallback + extra, fallbackBtn);
     }}
   }};
 

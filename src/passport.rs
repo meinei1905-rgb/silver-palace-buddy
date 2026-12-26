@@ -763,6 +763,16 @@ fn harvest_set_cookies(headers: &HeaderMap) -> Vec<(String, String)> {
     cookies
 }
 
+fn parse_decrypted_json_value(plain: &str) -> Value {
+    match serde_json::from_str::<Value>(plain) {
+        Ok(Value::String(inner)) => {
+            serde_json::from_str::<Value>(&inner).unwrap_or(Value::String(inner))
+        }
+        Ok(v) => v,
+        Err(_) => Value::String(plain.to_string()),
+    }
+}
+
 fn parse_outer_passport_response(
     body_text: &str,
     shared_key: &[u8; 32],
@@ -793,14 +803,9 @@ fn parse_outer_passport_response(
         None => None,
         Some(Value::String(s)) if !s.trim().is_empty() => {
             if let Ok(plain) = aes_gcm_decrypt_b64(shared_key, s) {
-                match serde_json::from_str::<Value>(&plain) {
-                    Ok(v) => Some(v),
-                    Err(_) => Some(Value::String(plain)),
-                }
-            } else if let Ok(v) = serde_json::from_str::<Value>(s) {
-                Some(v)
+                Some(parse_decrypted_json_value(&plain))
             } else {
-                Some(Value::String(s.clone()))
+                Some(parse_decrypted_json_value(s))
             }
         }
         Some(other) => Some(other.clone()),
@@ -1160,5 +1165,45 @@ mod tests {
         assert_eq!(roles[0].server_id, "7001");
         assert_eq!(roles[0].role_name, "Detective");
         assert_eq!(roles[0].normalized_server(), "ASIA");
+    }
+
+    #[test]
+    fn unwraps_double_encoded_aes_gcm_json_payload() {
+        let server_secret = EphemeralSecret::random(&mut OsRng);
+        let server_pubkey = server_secret.public_key();
+        let env = encrypt_passport_request(&server_pubkey, b"{}").expect("encrypt request");
+
+        let client_pubkey =
+            decode_spki_public_key_b64(&env.client_pub_b64).expect("decode client pubkey");
+        let server_shared = server_secret.diffie_hellman(&client_pubkey);
+        let server_key = derive_shared_aes_key(server_shared.raw_secret_bytes().as_slice());
+
+        // Match live Elementa /v3 wire format where AES-GCM plaintext is itself a JSON-quoted string.
+        let inner_obj = json!({
+            "channelToken": "ct_double",
+            "heiToken": "ht_double",
+            "passportId": "99887766",
+            "expireTime": 1798800000
+        });
+        let double_encoded = serde_json::to_string(&inner_obj.to_string()).expect("double encode");
+        let encrypted_ret =
+            aes_gcm_encrypt_b64(&server_key, double_encoded.as_bytes()).expect("encrypt ret");
+        let outer_json = json!({
+            "code": 0,
+            "message": "",
+            "data": encrypted_ret,
+        })
+        .to_string();
+
+        let parsed = parse_outer_passport_response(&outer_json, &env.shared_key, Vec::new())
+            .expect("parse outer");
+        assert!(parsed.ret.as_ref().is_some_and(Value::is_object));
+
+        let ctx = PassportFlowContext::new();
+        let session = parse_web_login_session(parsed.ret.as_ref(), &ctx, Vec::new())
+            .expect("parse double-encoded session");
+        assert_eq!(session.channel_token, "ct_double");
+        assert_eq!(session.hei_token, "ht_double");
+        assert_eq!(session.passport_id, "99887766");
     }
 }
