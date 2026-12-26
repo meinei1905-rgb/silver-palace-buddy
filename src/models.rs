@@ -427,11 +427,21 @@ pub struct StaminaTracker {
     pub alert_enabled: bool,
     #[serde(default)]
     pub last_alerted_for_sync_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub live_channel_id: Option<String>,
+    #[serde(default)]
+    pub live_message_id: Option<String>,
+    #[serde(default)]
+    pub last_live_value: Option<u32>,
     #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
 }
 
 impl StaminaTracker {
+    pub fn has_live_card(&self) -> bool {
+        self.live_channel_id.as_deref().is_some_and(|s| !s.is_empty())
+            && self.live_message_id.as_deref().is_some_and(|s| !s.is_empty())
+    }
     /// Compute live Vitality at `now`. No natural regeneration occurs at or above `VITALITY_CAP`.
     pub fn current_value(&self, now: DateTime<Utc>) -> u32 {
         if self.base_value >= VITALITY_CAP {

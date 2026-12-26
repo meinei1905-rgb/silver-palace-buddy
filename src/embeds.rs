@@ -116,8 +116,16 @@ pub fn build_accounts_panel(
     }
     .to_string();
 
-    let (btn_add, btn_rename, btn_delete, btn_settings, btn_redeem, btn_verify, footer) = match loc
-    {
+    let (
+        btn_add,
+        btn_rename,
+        btn_delete,
+        btn_settings,
+        btn_redeem,
+        btn_verify,
+        btn_stamina,
+        footer,
+    ) = match loc {
         Locale::En => (
             "+ Add accounts",
             "✏️ Edit nickname",
@@ -125,6 +133,7 @@ pub fn build_accounts_panel(
             "⚙️ Settings",
             "🎁 Redeem now",
             "🔄 Verify",
+            "⚡ Vitality",
             "Selected account will be the default one used for all commands",
         ),
         Locale::Vi => (
@@ -134,6 +143,7 @@ pub fn build_accounts_panel(
             "⚙️ Cài đặt",
             "🎁 Nhập code ngay",
             "🔄 Kiểm tra phiên",
+            "⚡ Tinh Lực",
             "Tài khoản đang chọn sẽ là mặc định cho mọi lệnh",
         ),
     };
@@ -161,6 +171,7 @@ pub fn build_accounts_panel(
             "components": [
                 { "type": 2, "style": 1, "label": btn_add, "custom_id": "sp_acc:add" },
                 { "type": 2, "style": 1, "label": btn_settings, "custom_id": "sp_acc:settings" },
+                { "type": 2, "style": 2, "label": btn_stamina, "custom_id": "sp_acc:stamina" },
             ]
         }]);
         return (tip, embed, components);
@@ -286,6 +297,7 @@ pub fn build_accounts_panel(
                 { "type": 2, "style": 1, "label": btn_settings, "custom_id": "sp_acc:settings" },
                 { "type": 2, "style": 3, "label": btn_redeem, "custom_id": "sp_acc:redeem" },
                 { "type": 2, "style": 2, "label": btn_verify, "custom_id": "sp_acc:verify" },
+                { "type": 2, "style": 2, "label": btn_stamina, "custom_id": "sp_acc:stamina" },
             ]
         }
     ]);
@@ -978,6 +990,7 @@ pub fn build_stamina_panel(
     now: DateTime<Utc>,
     locale: Locale,
 ) -> (Value, Value) {
+    let has_live = tracker.is_some_and(StaminaTracker::has_live_card);
     let (
         title,
         footer,
@@ -986,24 +999,46 @@ pub fn build_stamina_panel(
         lbl_alert_on,
         lbl_alert_off,
         lbl_thresh_prefix,
+        lbl_live_on,
+        lbl_live_off,
     ) = match locale {
         Locale::En => (
-            "⚡ Vitality Tracker — Silver Palace",
-            "Silver Palace has no web Vitality API yet — tap -30 / -60 after farming to keep DM alerts accurate to the minute.",
+            if has_live {
+                "⚡ Vitality Tracker — Silver Palace • LIVE"
+            } else {
+                "⚡ Vitality Tracker — Silver Palace"
+            },
+            if has_live {
+                "LIVE DM card auto-updates every +1 Vitality (6 min) • Tap -30 / -60 after farming"
+            } else {
+                "No official web Vitality API yet — tap Live DM Card for auto-updates every +1 (6 min)"
+            },
             "✏️ Set Value",
             "0 (Empty)",
             "🔔 DM Alert: ON",
             "🔕 DM Alert: OFF",
             "🎯 Alert",
+            "📡 Live DM: ON",
+            "📡 Live DM Card",
         ),
         Locale::Vi => (
-            "⚡ Theo dõi Tinh Lực — Silver Palace",
-            "Silver Palace chưa có API Tinh Lực trên web — bấm -30 / -60 sau khi đi phụ bản để nhắc DM chính xác từng phút.",
+            if has_live {
+                "⚡ Theo dõi Tinh Lực — Silver Palace • LIVE"
+            } else {
+                "⚡ Theo dõi Tinh Lực — Silver Palace"
+            },
+            if has_live {
+                "Bảng LIVE DM tự cập nhật mỗi +1 Tinh Lực (6 phút) • Bấm -30 / -60 sau khi đi phụ bản"
+            } else {
+                "Game chưa có API Tinh Lực trên web — bấm Bảng Live (DM) để tự nhảy số mỗi +1 (6 phút)"
+            },
             "✏️ Nhập số",
             "0 (Hết)",
             "🔔 Báo DM: BẬT",
             "🔕 Báo DM: TẮT",
             "🎯 Mốc",
+            "📡 Live DM: BẬT",
+            "📡 Bảng Live (DM)",
         ),
     };
 
@@ -1090,14 +1125,14 @@ pub fn build_stamina_panel(
                 • **Max Cap:** `{VITALITY_CAP}` (no natural overflow)\n\
                 • **Regen Rate:** `1` every `6 min` (`10/hr`, `24h` from `0 → {VITALITY_CAP}`)\n\
                 • **Quick Controls:** `-30` (standard run), `-60` (2× run), `+60` (Stabiliser)\n\n\
-                Tap **✏️ Set Value** below or run `/stamina current:171` to start live tracking & DM alerts!"
+                Tap **✏️ Set Value** below or run `/stamina current:120` to start live tracking & DM alerts!"
             ),
             Locale::Vi => format!(
                 "Bạn chưa đồng bộ số Tinh Lực hiện tại.\n\n\
                 • **Giới hạn tối đa:** `{VITALITY_CAP}` (không tự tích lũy tràn)\n\
                 • **Tốc độ hồi:** `1` mỗi `6 phút` (`10/giờ`, `24 giờ` từ `0 → {VITALITY_CAP}`)\n\
                 • **Nút thao tác nhanh:** `-30` (1 lượt), `-60` (lượt ×2), `+60` (Stabiliser)\n\n\
-                Bấm **✏️ Nhập số** bên dưới hoặc chạy `/stamina current:171` để bắt đầu đếm giờ và nhận nhắc DM!"
+                Bấm **✏️ Nhập số** bên dưới hoặc chạy `/stamina current:120` để bắt đầu đếm giờ và nhận nhắc DM!"
             ),
         };
         json!({
@@ -1184,6 +1219,13 @@ pub fn build_stamina_panel(
                     "style": 2,
                     "label": format!("{lbl_thresh_prefix}: {thresh}/{VITALITY_CAP}"),
                     "custom_id": "sp_stam:cycle_thresh",
+                    "disabled": no_tracker
+                },
+                {
+                    "type": 2,
+                    "style": if has_live { 3 } else { 1 },
+                    "label": if has_live { lbl_live_on } else { lbl_live_off },
+                    "custom_id": "sp_stam:pin_live",
                     "disabled": no_tracker
                 }
             ]
@@ -1701,7 +1743,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(ids.len(), 8);
+        assert_eq!(ids.len(), 9);
+        assert!(ids.contains("sp_stam:pin_live"));
 
         let tr = StaminaTracker {
             discord_user_id: 42,
@@ -1710,6 +1753,9 @@ mod tests {
             alert_threshold: 220,
             alert_enabled: true,
             last_alerted_for_sync_at: None,
+            live_channel_id: None,
+            live_message_id: None,
+            last_live_value: None,
             updated_at: now,
         };
         let (en_emb, en_comps) = build_stamina_panel(Some(&tr), Some(&acc), now, Locale::En);
@@ -1718,12 +1764,25 @@ mod tests {
         assert!(en_emb["footer"]["text"]
             .as_str()
             .unwrap()
-            .contains("-30 / -60"));
+            .contains("Live DM Card"));
         for row in en_comps.as_array().unwrap() {
             for btn in row["components"].as_array().unwrap() {
                 assert_eq!(btn["disabled"], false);
             }
         }
+
+        let live_tr = StaminaTracker {
+            live_channel_id: Some("dm_1".to_string()),
+            live_message_id: Some("msg_1".to_string()),
+            last_live_value: Some(171),
+            ..tr.clone()
+        };
+        let (live_emb, live_comps) = build_stamina_panel(Some(&live_tr), Some(&acc), now, Locale::Vi);
+        assert_eq!(
+            live_emb["title"],
+            "⚡ Theo dõi Tinh Lực — Silver Palace • LIVE"
+        );
+        assert_eq!(live_comps[1]["components"][3]["label"], "📡 Live DM: BẬT");
 
         let alert_tr = StaminaTracker {
             base_value: 220,

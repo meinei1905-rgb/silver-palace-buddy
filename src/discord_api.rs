@@ -27,6 +27,12 @@ enum SendMessageErr {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditMessageOutcome {
+    Updated,
+    NotFoundOrForbidden,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseAction {
     Fatal,
     ClearSession,
@@ -230,14 +236,17 @@ impl DiscordRest {
         &self,
         channel_id: &str,
         body: &Value,
-    ) -> Result<(), SendMessageErr> {
+    ) -> Result<Option<String>, SendMessageErr> {
         let url = format!("{DISCORD_API}/channels/{channel_id}/messages");
-        let (status, _) = self
+        let (status, text) = self
             .send_json_with_429_retry(Method::POST, &url, Some(body), Duration::from_secs(12))
             .await
             .map_err(|e| SendMessageErr::Other(format!("Send message error: {e}")))?;
         if status.is_success() {
-            return Ok(());
+            let msg_id = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("id").and_then(Value::as_str).map(String::from));
+            return Ok(msg_id);
         }
         if status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN {
             return Err(SendMessageErr::StaleChannel(status));
@@ -247,12 +256,12 @@ impl DiscordRest {
         )))
     }
 
-    pub async fn send_dm(
+    pub async fn send_dm_returning_ids(
         &self,
         discord_user_id: u64,
         embed: Value,
         components: Option<Value>,
-    ) -> Result<(), String> {
+    ) -> Result<(String, String), String> {
         let mut body = json!({ "embeds": [embed] });
         if let Some(comp) = components {
             body["components"] = comp;
@@ -261,7 +270,8 @@ impl DiscordRest {
         let cached_id = self.dm_channels.read().await.get(&discord_user_id).cloned();
         if let Some(ch_id) = cached_id {
             match self.post_channel_message_body(&ch_id, &body).await {
-                Ok(()) => return Ok(()),
+                Ok(Some(msg_id)) => return Ok((ch_id, msg_id)),
+                Ok(None) => return Err("Discord DM response missing message id".to_string()),
                 Err(SendMessageErr::StaleChannel(_)) => {
                     self.dm_channels.write().await.remove(&discord_user_id);
                 }
@@ -270,12 +280,50 @@ impl DiscordRest {
         }
 
         let fresh_id = self.open_dm_channel(discord_user_id).await?;
-        self.post_channel_message_body(&fresh_id, &body)
+        let msg_id = self
+            .post_channel_message_body(&fresh_id, &body)
             .await
             .map_err(|err| match err {
                 SendMessageErr::StaleChannel(st) => format!("Send message HTTP {st}"),
                 SendMessageErr::Other(msg) => msg,
-            })
+            })?
+            .ok_or_else(|| "Discord DM response missing message id".to_string())?;
+        Ok((fresh_id, msg_id))
+    }
+
+    pub async fn send_dm(
+        &self,
+        discord_user_id: u64,
+        embed: Value,
+        components: Option<Value>,
+    ) -> Result<(), String> {
+        self.send_dm_returning_ids(discord_user_id, embed, components)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn edit_channel_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        embed: Value,
+        components: Option<Value>,
+    ) -> Result<EditMessageOutcome, String> {
+        let url = format!("{DISCORD_API}/channels/{channel_id}/messages/{message_id}");
+        let mut body = json!({ "embeds": [embed] });
+        if let Some(comp) = components {
+            body["components"] = comp;
+        }
+        let (status, text) = self
+            .send_json_with_429_retry(Method::PATCH, &url, Some(&body), Duration::from_secs(12))
+            .await?;
+        if status.is_success() {
+            return Ok(EditMessageOutcome::Updated);
+        }
+        if status == StatusCode::NOT_FOUND || status == StatusCode::FORBIDDEN {
+            return Ok(EditMessageOutcome::NotFoundOrForbidden);
+        }
+        Err(format!("Edit message HTTP {status}: {text}"))
     }
 
     pub async fn send_channel_message(
@@ -294,6 +342,7 @@ impl DiscordRest {
         }
         self.post_channel_message_body(channel_id, &body)
             .await
+            .map(|_| ())
             .map_err(|err| match err {
                 SendMessageErr::StaleChannel(st) => format!("Send message HTTP {st}"),
                 SendMessageErr::Other(msg) => msg,

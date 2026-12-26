@@ -14,7 +14,7 @@ use tokio::sync::{Mutex, Semaphore};
 use crate::collector::CodeCollector;
 use crate::config::Settings;
 use crate::crypto::TokenCipher;
-use crate::discord_api::DiscordRest;
+use crate::discord_api::{DiscordRest, EditMessageOutcome};
 use crate::elementa::{extract_credentials_from_capture, ElementaClient};
 use crate::embeds::{
     build_account_connected_embed, build_accounts_embed, build_accounts_panel,
@@ -153,6 +153,7 @@ pub fn slash_commands_definition() -> Value {
         {
             "name": "notify-channel",
             "description": "(Server Admin) Configure new Silver Palace code alerts for this server",
+            "dm_permission": false,
             "options": [
                 {
                     "type": 1,
@@ -178,6 +179,7 @@ pub fn slash_commands_definition() -> Value {
         {
             "name": "sources",
             "description": "(Admin) Inspect or add watched Silver Palace code websites",
+            "dm_permission": false,
             "options": [
                 { "type": 1, "name": "list", "description": "List watched websites and custom sources" },
                 {
@@ -202,6 +204,7 @@ pub fn slash_commands_definition() -> Value {
             "name": "admin",
             "description": "(Admin) Inspect linked users and add, remove, or block bot users",
             "default_member_permissions": "8",
+            "dm_permission": false,
             "options": [
                 {
                     "type": 1,
@@ -246,12 +249,12 @@ pub fn slash_commands_definition() -> Value {
         },
         {
             "name": "stamina",
-            "description": "Track Silver Palace Vitality (Tinh Lực, 240 cap, 1 per 6m) and DM alerts",
+            "description": "Track Silver Palace Vitality (Tinh Lực, 240 cap, 1 per 6m) and LIVE DM alerts",
             "options": [
                 {
                     "type": 4,
                     "name": "current",
-                    "description": "Current Vitality / Tinh Lực in-game (e.g. 171)",
+                    "description": "Current Vitality / Tinh Lực in-game (e.g. 120)",
                     "required": false,
                     "min_value": 0,
                     "max_value": 999
@@ -268,6 +271,12 @@ pub fn slash_commands_definition() -> Value {
                     "type": 5,
                     "name": "alert",
                     "description": "Enable or disable DM alerts when Vitality reaches threshold",
+                    "required": false
+                },
+                {
+                    "type": 5,
+                    "name": "live",
+                    "description": "Pin/refresh a LIVE auto-updating Vitality card in your DM",
                     "required": false
                 }
             ]
@@ -1255,10 +1264,141 @@ impl BotEngine {
         }
     }
 
-    /// Periodic 60-second Vitality / Stamina DM alert dispatcher.
-    /// Marks each due tracker alerted unconditionally after attempting delivery so closed DMs never loop.
+    /// Pin or replace a persistent LIVE auto-updating Vitality card in the user's DM.
+    async fn pin_or_refresh_live_stamina_dm(
+        &self,
+        user_id: u64,
+        locale: Locale,
+    ) -> Result<(String, String), String> {
+        let Some(mut tracker) = self.store.get_stamina(user_id).await else {
+            return Err(match locale {
+                Locale::En => "Set your current Vitality first via `/stamina current:120`.".to_string(),
+                Locale::Vi => "Hãy nhập số Tinh Lực hiện tại trước bằng `/stamina current:120`.".to_string(),
+            });
+        };
+        let now = Utc::now();
+        let current = tracker.current_value(now);
+        // Mark preview tracker as LIVE so the freshly posted DM card displays the LIVE badge immediately.
+        tracker.live_channel_id = Some("_".to_string());
+        tracker.live_message_id = Some("_".to_string());
+        let default_acc = self.store.list_accounts(user_id).await.into_iter().next();
+        let (embed, comps) =
+            build_stamina_panel(Some(&tracker), default_acc.as_ref(), now, locale);
+        let (ch_id, msg_id) = self
+            .discord
+            .send_dm_returning_ids(user_id, embed, Some(comps))
+            .await?;
+        let _ = self
+            .store
+            .set_stamina_live_message(
+                user_id,
+                Some(ch_id.clone()),
+                Some(msg_id.clone()),
+                Some(current),
+            )
+            .await;
+        Ok((ch_id, msg_id))
+    }
+
+    /// Synchronize a user's pinned LIVE DM card immediately after an interaction changes their Vitality.
+    async fn sync_live_stamina_card(&self, user_id: u64, skip_message_id: Option<&str>) {
+        let Some(tracker) = self.store.get_stamina(user_id).await else {
+            return;
+        };
+        let (Some(ch_id), Some(msg_id)) = (
+            tracker.live_channel_id.as_deref(),
+            tracker.live_message_id.as_deref(),
+        ) else {
+            return;
+        };
+        let now = Utc::now();
+        let current = tracker.current_value(now);
+        if skip_message_id == Some(msg_id) {
+            self.store
+                .set_stamina_last_live_value_in_memory(user_id, current)
+                .await;
+            return;
+        }
+        let us = self.store.get_user_settings(user_id).await;
+        let default_acc = self.store.list_accounts(user_id).await.into_iter().next();
+        let (embed, comps) =
+            build_stamina_panel(Some(&tracker), default_acc.as_ref(), now, us.locale);
+        match self
+            .discord
+            .edit_channel_message(ch_id, msg_id, embed, Some(comps))
+            .await
+        {
+            Ok(EditMessageOutcome::Updated) => {
+                self.store
+                    .set_stamina_last_live_value_in_memory(user_id, current)
+                    .await;
+            }
+            Ok(EditMessageOutcome::NotFoundOrForbidden) => {
+                let _ = self
+                    .store
+                    .set_stamina_live_message(user_id, None, None, None)
+                    .await;
+            }
+            Err(e) => {
+                tracing::debug!("Could not sync LIVE Vitality card for user {user_id}: {e}");
+            }
+        }
+    }
+
+    /// Periodic 60-second Vitality LIVE card updater + threshold DM alert dispatcher.
+    /// - Edits pinned LIVE DM cards in-place whenever `current_value(now)` ticks (+1 every 6 min).
+    /// - Sends a threshold DM ping once per sync when crossing `alert_threshold`.
     pub async fn run_stamina_alert_check(&self) {
         let now = Utc::now();
+
+        // 1. Live DM card refresh pass (only edits when Vitality integer actually changed).
+        let live_trackers = self.store.list_live_stamina_trackers().await;
+        for tracker in live_trackers {
+            let current = tracker.current_value(now);
+            if tracker.last_live_value == Some(current) {
+                continue;
+            }
+            let (Some(ch_id), Some(msg_id)) = (
+                tracker.live_channel_id.as_deref(),
+                tracker.live_message_id.as_deref(),
+            ) else {
+                continue;
+            };
+            let us = self.store.get_user_settings(tracker.discord_user_id).await;
+            let default_acc = self
+                .store
+                .list_accounts(tracker.discord_user_id)
+                .await
+                .into_iter()
+                .next();
+            let (embed, comps) =
+                build_stamina_panel(Some(&tracker), default_acc.as_ref(), now, us.locale);
+            match self
+                .discord
+                .edit_channel_message(ch_id, msg_id, embed, Some(comps))
+                .await
+            {
+                Ok(EditMessageOutcome::Updated) => {
+                    self.store
+                        .set_stamina_last_live_value_in_memory(tracker.discord_user_id, current)
+                        .await;
+                }
+                Ok(EditMessageOutcome::NotFoundOrForbidden) => {
+                    let _ = self
+                        .store
+                        .set_stamina_live_message(tracker.discord_user_id, None, None, None)
+                        .await;
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        "Could not refresh LIVE Vitality card for user {}: {e}",
+                        tracker.discord_user_id
+                    );
+                }
+            }
+        }
+
+        // 2. Threshold DM alert ping pass (fires once per sync cycle).
         let due = self.store.list_due_stamina_alerts(now).await;
         for tracker in due {
             let us = self.store.get_user_settings(tracker.discord_user_id).await;
@@ -1907,6 +2047,10 @@ impl BotEngine {
                         let current_opt = get_opt_u64(&opts, "current").map(|v| v as u32);
                         let alert_at_opt = get_opt_u64(&opts, "alert_at").map(|v| v as u32);
                         let alert_opt = get_opt_bool(&opts, "alert");
+                        let live_opt = get_opt_bool(&opts, "live");
+                        let in_dm = payload.get("guild_id").is_none();
+                        let mut changed = false;
+
                         if let Some(curr) = current_opt {
                             if let Err(e) = self
                                 .store
@@ -1919,6 +2063,7 @@ impl BotEngine {
                                     .await;
                                 return;
                             }
+                            changed = true;
                         } else if alert_at_opt.is_some() || alert_opt.is_some() {
                             if let Err(e) = self
                                 .store
@@ -1931,12 +2076,70 @@ impl BotEngine {
                                     .await;
                                 return;
                             }
+                            changed = true;
                         }
+
+                        let has_live_now = self
+                            .store
+                            .get_stamina(user_id)
+                            .await
+                            .is_some_and(|t| t.has_live_card());
+                        let should_pin_live = live_opt == Some(true)
+                            || (in_dm && current_opt.is_some() && !has_live_now && live_opt != Some(false));
+
+                        if live_opt == Some(false) && has_live_now {
+                            let _ = self
+                                .store
+                                .set_stamina_live_message(user_id, None, None, None)
+                                .await;
+                        } else if should_pin_live {
+                            match self.pin_or_refresh_live_stamina_dm(user_id, us.locale).await {
+                                Ok((ch_id, msg_id)) => {
+                                    let link = format!("https://discord.com/channels/@me/{ch_id}/{msg_id}");
+                                    let msg = match us.locale {
+                                        Locale::En => format!(
+                                            "📡 Pinned a **LIVE Vitality card** in your DM (auto-updates every +1 / 6 min): {link}"
+                                        ),
+                                        Locale::Vi => format!(
+                                            "📡 Đã ghim **bảng Tinh Lực LIVE** trong DM (tự nhảy số mỗi +1 / 6 phút): {link}"
+                                        ),
+                                    };
+                                    let _ = self
+                                        .discord
+                                        .respond_ephemeral_text(id, token, &msg)
+                                        .await;
+                                    return;
+                                }
+                                Err(err) if live_opt == Some(true) => {
+                                    let msg = match us.locale {
+                                        Locale::En => format!(
+                                            "❌ Could not send LIVE DM card ({err}). Make sure DMs from server members are enabled."
+                                        ),
+                                        Locale::Vi => format!(
+                                            "❌ Không gửi được bảng LIVE qua DM ({err}). Hãy bật Tin nhắn trực tiếp trong Quyền riêng tư server chung với bot."
+                                        ),
+                                    };
+                                    let _ = self
+                                        .discord
+                                        .respond_ephemeral_text(id, token, &msg)
+                                        .await;
+                                    return;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+
                         let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
                         let _ = self
                             .discord
                             .respond_ephemeral_embed(id, token, embed, Some(comps))
                             .await;
+                        if changed {
+                            let eng = self.clone();
+                            tokio::spawn(async move {
+                                eng.sync_live_stamina_card(user_id, None).await;
+                            });
+                        }
                     }
                     "notify-channel" => {
                         let Some(guild_id) = payload
@@ -2627,6 +2830,13 @@ impl BotEngine {
                             .respond_ephemeral_embed(id, token, embed, Some(comps))
                             .await;
                     }
+                    "sp_acc:stamina" => {
+                        let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
+                        let _ = self
+                            .discord
+                            .respond_ephemeral_embed(id, token, embed, Some(comps))
+                            .await;
+                    }
                     "sp_acc:redeem" => {
                         let _ = self.discord.defer_ephemeral(id, token).await;
                         let selected_uid = self
@@ -2722,21 +2932,46 @@ impl BotEngine {
                         let _ = self.discord.show_modal(id, token, modal).await;
                     }
                     "sp_stam:set0" => {
+                        let clicked_msg = payload
+                            .get("message")
+                            .and_then(|m| m.get("id"))
+                            .and_then(Value::as_str)
+                            .map(String::from);
                         let _ = self.store.set_stamina(user_id, 0, None, None).await;
                         let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
                         let _ = self
                             .discord
                             .update_message_embed(id, token, embed, comps)
                             .await;
+                        let eng = self.clone();
+                        tokio::spawn(async move {
+                            eng.sync_live_stamina_card(user_id, clicked_msg.as_deref())
+                                .await;
+                        });
                     }
                     "sp_stam:refresh" => {
+                        let clicked_msg = payload
+                            .get("message")
+                            .and_then(|m| m.get("id"))
+                            .and_then(Value::as_str)
+                            .map(String::from);
                         let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
                         let _ = self
                             .discord
                             .update_message_embed(id, token, embed, comps)
                             .await;
+                        let eng = self.clone();
+                        tokio::spawn(async move {
+                            eng.sync_live_stamina_card(user_id, clicked_msg.as_deref())
+                                .await;
+                        });
                     }
                     "sp_stam:toggle" => {
+                        let clicked_msg = payload
+                            .get("message")
+                            .and_then(|m| m.get("id"))
+                            .and_then(Value::as_str)
+                            .map(String::from);
                         if let Some(tr) = self.store.get_stamina(user_id).await {
                             let _ = self
                                 .store
@@ -2748,8 +2983,18 @@ impl BotEngine {
                             .discord
                             .update_message_embed(id, token, embed, comps)
                             .await;
+                        let eng = self.clone();
+                        tokio::spawn(async move {
+                            eng.sync_live_stamina_card(user_id, clicked_msg.as_deref())
+                                .await;
+                        });
                     }
                     "sp_stam:cycle_thresh" => {
+                        let clicked_msg = payload
+                            .get("message")
+                            .and_then(|m| m.get("id"))
+                            .and_then(Value::as_str)
+                            .map(String::from);
                         if let Some(tr) = self.store.get_stamina(user_id).await {
                             let next = next_stamina_threshold(tr.alert_threshold);
                             let _ = self
@@ -2762,9 +3007,53 @@ impl BotEngine {
                             .discord
                             .update_message_embed(id, token, embed, comps)
                             .await;
+                        let eng = self.clone();
+                        tokio::spawn(async move {
+                            eng.sync_live_stamina_card(user_id, clicked_msg.as_deref())
+                                .await;
+                        });
+                    }
+                    "sp_stam:pin_live" => {
+                        match self.pin_or_refresh_live_stamina_dm(user_id, us.locale).await {
+                            Ok((ch_id, msg_id)) => {
+                                let link =
+                                    format!("https://discord.com/channels/@me/{ch_id}/{msg_id}");
+                                let msg = match us.locale {
+                                    Locale::En => format!(
+                                        "📡 Sent a **LIVE Vitality card** to your DM (auto-updates every +1 / 6 min): {link}"
+                                    ),
+                                    Locale::Vi => format!(
+                                        "📡 Đã gửi **bảng Tinh Lực LIVE** vào DM của bạn (tự nhảy số mỗi +1 / 6 phút): {link}"
+                                    ),
+                                };
+                                let _ = self
+                                    .discord
+                                    .respond_ephemeral_text(id, token, &msg)
+                                    .await;
+                            }
+                            Err(err) => {
+                                let msg = match us.locale {
+                                    Locale::En => format!(
+                                        "❌ Could not send LIVE DM card ({err}). Enable Direct Messages from server members in Privacy Settings."
+                                    ),
+                                    Locale::Vi => format!(
+                                        "❌ Không gửi được bảng LIVE qua DM ({err}). Hãy bật Tin nhắn trực tiếp trong Quyền riêng tư server chung với bot."
+                                    ),
+                                };
+                                let _ = self
+                                    .discord
+                                    .respond_ephemeral_text(id, token, &msg)
+                                    .await;
+                            }
+                        }
                     }
                     _ => {
                         if let Some(delta_str) = cid.strip_prefix("sp_stam:adj:") {
+                            let clicked_msg = payload
+                                .get("message")
+                                .and_then(|m| m.get("id"))
+                                .and_then(Value::as_str)
+                                .map(String::from);
                             if let Ok(delta) = delta_str.parse::<i32>() {
                                 let _ = self.store.adjust_stamina(user_id, delta).await;
                             }
@@ -2773,6 +3062,11 @@ impl BotEngine {
                                 .discord
                                 .update_message_embed(id, token, embed, comps)
                                 .await;
+                            let eng = self.clone();
+                            tokio::spawn(async move {
+                                eng.sync_live_stamina_card(user_id, clicked_msg.as_deref())
+                                    .await;
+                            });
                         } else if let Some(rest) = cid.strip_prefix("sp_admin:users:") {
                             if !self.settings.is_admin(user_id) {
                                 let _ = self
@@ -3074,6 +3368,11 @@ impl BotEngine {
                             .await;
                         return;
                     }
+                    let modal_msg = payload
+                        .get("message")
+                        .and_then(|m| m.get("id"))
+                        .and_then(Value::as_str)
+                        .map(String::from);
                     let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
                     if self
                         .discord
@@ -3086,6 +3385,11 @@ impl BotEngine {
                             .respond_ephemeral_embed(id, token, embed, Some(comps))
                             .await;
                     }
+                    let eng = self.clone();
+                    tokio::spawn(async move {
+                        eng.sync_live_stamina_card(user_id, modal_msg.as_deref())
+                            .await;
+                    });
                 }
             }
             _ => {}
@@ -3136,6 +3440,7 @@ mod tests {
             .find(|c| c.get("name").and_then(Value::as_str) == Some("admin"))
             .expect("missing /admin command");
         assert_eq!(admin["default_member_permissions"], "8");
+        assert_eq!(admin["dm_permission"], false);
         let subs: Vec<&str> = admin["options"]
             .as_array()
             .unwrap()
@@ -3148,13 +3453,14 @@ mod tests {
             .iter()
             .find(|c| c.get("name").and_then(Value::as_str) == Some("stamina"))
             .expect("missing /stamina command");
+        assert!(stamina.get("dm_permission").is_none());
         let stam_opts: Vec<&str> = stamina["options"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|o| o.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(stam_opts, vec!["current", "alert_at", "alert"]);
+        assert_eq!(stam_opts, vec!["current", "alert_at", "alert", "live"]);
     }
 
     #[test]

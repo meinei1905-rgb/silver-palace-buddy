@@ -1216,6 +1216,9 @@ impl Store {
             alert_threshold: resolved_threshold,
             alert_enabled: resolved_enabled,
             last_alerted_for_sync_at: None,
+            live_channel_id: existing.as_ref().and_then(|e| e.live_channel_id.clone()),
+            live_message_id: existing.as_ref().and_then(|e| e.live_message_id.clone()),
+            last_live_value: existing.as_ref().and_then(|e| e.last_live_value),
             updated_at: now,
         };
         guard
@@ -1330,6 +1333,52 @@ impl Store {
             self.save_locked(&mut guard).await?;
         }
         Ok(())
+    }
+
+    pub async fn set_stamina_live_message(
+        &self,
+        discord_user_id: u64,
+        channel_id: Option<String>,
+        message_id: Option<String>,
+        rendered_value: Option<u32>,
+    ) -> Result<Option<StaminaTracker>, String> {
+        let mut guard = self.inner.write().await;
+        let saved = if let Some(entry) = guard.stamina_trackers.get_mut(&discord_user_id) {
+            entry.live_channel_id = channel_id.filter(|s| !s.trim().is_empty());
+            entry.live_message_id = message_id.filter(|s| !s.trim().is_empty());
+            entry.last_live_value = rendered_value;
+            entry.updated_at = Utc::now();
+            Some(entry.clone())
+        } else {
+            None
+        };
+        if saved.is_some() {
+            self.save_locked(&mut guard).await?;
+        }
+        Ok(saved)
+    }
+
+    pub async fn set_stamina_last_live_value_in_memory(
+        &self,
+        discord_user_id: u64,
+        rendered_value: u32,
+    ) {
+        let mut guard = self.inner.write().await;
+        if let Some(entry) = guard.stamina_trackers.get_mut(&discord_user_id) {
+            entry.last_live_value = Some(rendered_value);
+        }
+    }
+
+    pub async fn list_live_stamina_trackers(&self) -> Vec<StaminaTracker> {
+        let guard = self.inner.read().await;
+        let mut live: Vec<StaminaTracker> = guard
+            .stamina_trackers
+            .values()
+            .filter(|t| !guard.blocked_users.contains(&t.discord_user_id) && t.has_live_card())
+            .cloned()
+            .collect();
+        live.sort_by_key(|t| t.discord_user_id);
+        live
     }
 }
 
@@ -2004,6 +2053,9 @@ mod tests {
                 alert_threshold: 220,
                 alert_enabled: true,
                 last_alerted_for_sync_at: None,
+                live_channel_id: None,
+                live_message_id: None,
+                last_live_value: None,
                 updated_at: t0,
             };
             assert_eq!(tracker.current_value(t0), 171);
@@ -2084,6 +2136,40 @@ mod tests {
                 .unwrap();
             assert_eq!(updated_prefs.alert_threshold, 240);
             assert!(updated_prefs.last_alerted_for_sync_at.is_none());
+
+            // Live DM card attachment persists across set_stamina updates and skips blocked users.
+            let attached = store
+                .set_stamina_live_message(
+                    8008,
+                    Some("dm_ch_1".to_string()),
+                    Some("dm_msg_1".to_string()),
+                    Some(71),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(attached.has_live_card());
+            assert_eq!(store.list_live_stamina_trackers().await.len(), 1);
+
+            let resynced = store.set_stamina(8008, 120, None, None).await.unwrap();
+            assert_eq!(resynced.live_channel_id.as_deref(), Some("dm_ch_1"));
+            assert_eq!(resynced.live_message_id.as_deref(), Some("dm_msg_1"));
+            store.set_stamina_last_live_value_in_memory(8008, 120).await;
+            assert_eq!(
+                store.get_stamina(8008).await.unwrap().last_live_value,
+                Some(120)
+            );
+
+            store.block_user(8008).await.unwrap();
+            assert!(store.list_live_stamina_trackers().await.is_empty());
+            store.unblock_user(8008).await.unwrap();
+            assert_eq!(store.list_live_stamina_trackers().await.len(), 1);
+
+            store
+                .set_stamina_live_message(8008, None, None, None)
+                .await
+                .unwrap();
+            assert!(store.list_live_stamina_trackers().await.is_empty());
 
             let _ = tokio::fs::remove_file(&path).await;
         });
