@@ -466,6 +466,77 @@ impl DiscordRest {
         self.interaction_callback(id, token, json!({ "type": 9, "data": modal_data }))
             .await
     }
+
+    /// Ensure the live Discord Bot username and Application name match `desired_name`.
+    /// Only sends PATCH requests when the live name differs (avoids wasting Discord rate limits).
+    pub async fn sync_bot_name(&self, current_username: &str, desired_name: &str) {
+        let target = desired_name.trim();
+        if target.len() < 2 || target.len() > 32 {
+            return;
+        }
+
+        if current_username != target {
+            let url = format!("{DISCORD_API}/users/@me");
+            let payload = json!({ "username": target });
+            match self
+                .send_json_with_429_retry(
+                    Method::PATCH,
+                    &url,
+                    Some(&payload),
+                    Duration::from_secs(15),
+                )
+                .await
+            {
+                Ok((status, _)) if status.is_success() => {
+                    tracing::info!("Updated Discord bot username to '{target}'.");
+                }
+                Ok((status, body)) => {
+                    tracing::warn!(
+                        "Could not update Discord bot username to '{target}' (HTTP {status}): {body}"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!("Could not update Discord bot username to '{target}': {e}");
+                }
+            }
+        }
+
+        let app_url = format!("{DISCORD_API}/applications/@me");
+        let current_app_name = match self
+            .send_json_with_429_retry(Method::GET, &app_url, None, Duration::from_secs(12))
+            .await
+        {
+            Ok((status, body)) if status.is_success() => serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v.get("name").and_then(Value::as_str).map(String::from)),
+            _ => None,
+        };
+
+        if current_app_name.as_deref() != Some(target) {
+            let payload = json!({ "name": target });
+            match self
+                .send_json_with_429_retry(
+                    Method::PATCH,
+                    &app_url,
+                    Some(&payload),
+                    Duration::from_secs(15),
+                )
+                .await
+            {
+                Ok((status, _)) if status.is_success() => {
+                    tracing::info!("Updated Discord application name to '{target}'.");
+                }
+                Ok((status, body)) => {
+                    tracing::warn!(
+                        "Could not update Discord application name to '{target}' (HTTP {status}): {body}"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!("Could not update Discord application name to '{target}': {e}");
+                }
+            }
+        }
+    }
 }
 
 fn parse_retry_after_secs(body_text: &str, header_retry: Option<f64>) -> f64 {
@@ -551,6 +622,7 @@ enum ReadEvent<I> {
 pub async fn run_gateway<F, Fut>(
     rest: DiscordRest,
     token: String,
+    desired_bot_name: Option<String>,
     guild_id: Option<u64>,
     commands_def: Value,
     on_interaction: F,
@@ -564,6 +636,7 @@ pub async fn run_gateway<F, Fut>(
     let mut resume_url: Option<String> = None;
     let mut last_seq: Option<u64> = None;
     let mut commands_synced = false;
+    let mut identity_synced = false;
 
     loop {
         if *shutdown.borrow() {
@@ -865,6 +938,12 @@ pub async fn run_gateway<F, Fut>(
                             app_id,
                             guilds
                         );
+                        if !identity_synced {
+                            identity_synced = true;
+                            if let Some(ref target_name) = desired_bot_name {
+                                rest.sync_bot_name(user_name, target_name).await;
+                            }
+                        }
                         if !app_id.is_empty() {
                             rest.set_app_id(app_id.clone()).await;
                             if !commands_synced {

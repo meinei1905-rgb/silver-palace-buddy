@@ -35,6 +35,7 @@ impl fmt::Debug for XWatchConfig {
 #[derive(Clone)]
 pub struct Settings {
     pub discord_bot_token: String,
+    pub discord_bot_name: Option<String>,
     pub discord_guild_id: Option<u64>,
     pub discord_admin_ids: Vec<u64>,
     pub encryption_key: String,
@@ -70,6 +71,7 @@ impl fmt::Debug for Settings {
                     &"<redacted>"
                 },
             )
+            .field("discord_bot_name", &self.discord_bot_name)
             .field("discord_guild_id", &self.discord_guild_id)
             .field("discord_admin_ids", &self.discord_admin_ids)
             .field(
@@ -236,8 +238,15 @@ impl Settings {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("data/store.json"));
 
+        let discord_bot_name = match env_str("DISCORD_BOT_NAME") {
+            None => Some("Ashley the Assistant".to_string()),
+            Some(v) if v.eq_ignore_ascii_case("none") || v == "-" => None,
+            Some(v) => Some(v),
+        };
+
         Self {
             discord_bot_token: env_str("DISCORD_BOT_TOKEN").unwrap_or_default(),
+            discord_bot_name,
             discord_guild_id: env_str("DISCORD_GUILD_ID").and_then(|v| v.parse::<u64>().ok()),
             discord_admin_ids: parse_u64_list(env_str("DISCORD_ADMIN_IDS")),
             encryption_key: env_str("ENCRYPTION_KEY").unwrap_or_default(),

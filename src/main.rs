@@ -367,6 +367,7 @@ async fn async_main(check_codes_once: bool) {
     } else {
         let gw_engine = engine.clone();
         let gw_token = settings.discord_bot_token.clone();
+        let gw_bot_name = settings.discord_bot_name.clone();
         let gw_guild = settings.discord_guild_id;
         let gw_shutdown = shutdown_rx.clone();
         let cmds = slash_commands_definition();
@@ -374,6 +375,7 @@ async fn async_main(check_codes_once: bool) {
             run_gateway(
                 discord,
                 gw_token,
+                gw_bot_name,
                 gw_guild,
                 cmds,
                 move |interaction| {
