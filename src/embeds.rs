@@ -138,11 +138,11 @@ pub fn build_accounts_panel(
         let (title, desc) = match loc {
             Locale::En => (
                 "No Linked Silver Palace Accounts",
-                "Click **+ Add accounts** below to sign in with your Elementa account (Email / OTP) or paste a session.\n\nOnce linked, Silver Palace Buddy automatically redeems every confirmed gift code 24/7 and sends results straight to your DM.",
+                "Click **+ Add accounts** below to sign in with your Elementa account (Email / OTP) or paste a session.\n\nOnce linked, Ashley the Assistant automatically redeems every confirmed gift code 24/7 and sends results straight to your DM.",
             ),
             Locale::Vi => (
                 "Chưa có tài khoản Silver Palace nào",
-                "Bấm **+ Thêm tài khoản** bên dưới để đăng nhập Elementa (Email / OTP) hoặc dán phiên thủ công.\n\nSau khi liên kết, Silver Palace Buddy sẽ tự động nhập mọi gift code mới 24/7 và gửi kết quả qua DM.",
+                "Bấm **+ Thêm tài khoản** bên dưới để đăng nhập Elementa (Email / OTP) hoặc dán phiên thủ công.\n\nSau khi liên kết, Ashley the Assistant sẽ tự động nhập mọi gift code mới 24/7 và gửi kết quả qua DM.",
             ),
         };
         let embed = json!({
@@ -575,7 +575,7 @@ pub fn build_settings_embed_and_components(settings: &UserSettings) -> (Value, V
 
     let (title, desc, b_auto, b_dm, b_alr, b_theme, b_lang) = match loc {
         Locale::En => (
-            "Silver Palace Buddy Settings",
+            "Ashley the Assistant Settings",
             format!(
                 "• **Auto Code Redemption:** `{}`\n• **DM Notifications:** `{}`\n• **Notify Already Redeemed:** `{}`\n• **Theme:** `{theme_label}`\n• **Language:** `EN`",
                 on_off(settings.auto_redeem),
@@ -596,7 +596,7 @@ pub fn build_settings_embed_and_components(settings: &UserSettings) -> (Value, V
             "🌐 Language: EN → VI".to_string(),
         ),
         Locale::Vi => (
-            "Cài đặt Silver Palace Buddy",
+            "Cài đặt Ashley the Assistant",
             format!(
                 "• **Tự động nhập code:** `{}`\n• **Thông báo DM:** `{}`\n• **Báo code đã nhập:** `{}`\n• **Giao diện:** `{theme_label}`\n• **Ngôn ngữ:** `VI`",
                 on_off(settings.auto_redeem),
@@ -752,8 +752,8 @@ pub fn build_status_embed(
     locale: Locale,
 ) -> Value {
     let title = match locale {
-        Locale::En => "Silver Palace Buddy — Passive Rust Daemon Status",
-        Locale::Vi => "Silver Palace Buddy — Trạng thái hệ thống Rust 24/7",
+        Locale::En => "Ashley the Assistant — Passive Rust Daemon Status",
+        Locale::Vi => "Ashley the Assistant — Trạng thái hệ thống Rust 24/7",
     };
     let sources_text = if watch_states.is_empty() {
         "—".to_string()
@@ -927,7 +927,7 @@ pub fn build_keepalive_reminder_embed(url: &str, days: u64, locale: Locale) -> (
         "title": title,
         "description": desc,
         "color": COLOR_REMINDER,
-        "footer": { "text": "Silver Palace Buddy • 24/7 Keep-Alive Reminder" },
+        "footer": { "text": "Ashley the Assistant • 24/7 Keep-Alive Reminder" },
         "timestamp": Utc::now().to_rfc3339(),
     });
     let components = json!([{

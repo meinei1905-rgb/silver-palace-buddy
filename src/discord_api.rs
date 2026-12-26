@@ -843,7 +843,7 @@ pub async fn run_gateway<F, Fut>(
                             .get("user")
                             .and_then(|u| u.get("username"))
                             .and_then(Value::as_str)
-                            .unwrap_or("Silver Palace Buddy");
+                            .unwrap_or("Ashley the Assistant");
                         let app_id = d
                             .get("application")
                             .and_then(|a| a.get("id"))

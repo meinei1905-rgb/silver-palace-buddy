@@ -1876,16 +1876,16 @@ pub fn build_console_bridge_js(
     let msgs = match locale {
         Locale::Vi => json!({
             "wrongHost": "Hãy chạy script này trên tab silverpalace.elementagames.com/special/gift/ sau khi đăng nhập!",
-            "armed": "Silver Palace Buddy đã sẵn sàng — hãy bấm 'Redemption History / Lịch sử đổi quà' trên trang này.",
-            "sending": "Đã bắt phiên! Đang gửi về Silver Palace Buddy...",
+            "armed": "Ashley the Assistant đã sẵn sàng — hãy bấm 'Redemption History / Lịch sử đổi quà' trên trang này.",
+            "sending": "Đã bắt phiên! Đang gửi về Ashley the Assistant...",
             "done": "Kết nối thành công! Hãy quay lại Discord kiểm tra DM.",
             "formSent": "Đang gửi phiên qua tab mới an toàn (Mixed-Content fallback)...",
             "fail": "Kết nối thất bại: ",
         }),
         Locale::En => json!({
             "wrongHost": "Run this script on https://silverpalace.elementagames.com/special/gift/ after signing in!",
-            "armed": "Silver Palace Buddy ready — click 'Redemption History' on this page to finish linking.",
-            "sending": "Session captured! Sending to Silver Palace Buddy...",
+            "armed": "Ashley the Assistant ready — click 'Redemption History' on this page to finish linking.",
+            "sending": "Session captured! Sending to Ashley the Assistant...",
             "done": "Connected! Check your Discord DM for confirmation.",
             "formSent": "Submitting session via safe form tab (Mixed-Content fallback)...",
             "fail": "Connection failed: ",
@@ -2756,7 +2756,7 @@ fn render_error_html(
     let body = format!(
         r#"<main class="wrap-connect">
   <div class="topbar">
-    <div class="brand"><span class="brand-gem">✦</span><span>Silver Palace Buddy</span></div>
+    <div class="brand"><span class="brand-gem">✦</span><span>Ashley the Assistant</span></div>
     <a class="btn btn-slate btn-sm" href="/dashboard">{dash_lbl}</a>
   </div>
   <section class="panel panel-gold" style="text-align:center;padding:32px 22px;">
@@ -2777,7 +2777,7 @@ fn render_error_html(
         portal = html_escape(GIFT_PORTAL_URL),
         portal_lbl = html_escape(portal_lbl),
     );
-    html_shell(&format!("{title} — Silver Palace Buddy"), locale, &body, "")
+    html_shell(&format!("{title} — Ashley the Assistant"), locale, &body, "")
 }
 
 fn render_form_success_html(out: &ConnectSubmissionOutcome) -> String {
@@ -2797,7 +2797,7 @@ fn render_form_success_html(out: &ConnectSubmissionOutcome) -> String {
     let body = format!(
         r#"<main class="wrap-connect">
   <div class="topbar">
-    <div class="brand"><span class="brand-gem">✦</span><span>Silver Palace Buddy</span></div>
+    <div class="brand"><span class="brand-gem">✦</span><span>Ashley the Assistant</span></div>
     <a class="btn btn-slate btn-sm" href="/dashboard">{btn_dash}</a>
   </div>
   <section class="panel panel-gold success-card" style="padding:30px 22px;">
@@ -2823,7 +2823,7 @@ fn render_form_success_html(out: &ConnectSubmissionOutcome) -> String {
         server = html_escape(&out.server),
         msg = html_escape(&out.message),
     );
-    html_shell("Connected — Silver Palace Buddy", out.locale, &body, "")
+    html_shell("Connected — Ashley the Assistant", out.locale, &body, "")
 }
 
 fn render_connect_html(
@@ -2925,7 +2925,7 @@ fn render_connect_html(
             "Bot đã nhận tài khoản, đồng bộ lịch sử code và gửi xác nhận qua DM Discord của bạn.",
             "Dành cho tài khoản đăng nhập bằng Google / Apple / Facebook: đăng nhập trên cổng chính thức rồi dùng Bookmarklet 1 chạm hoặc dán Copy as fetch / cURL.",
             "Mở cổng nhập code Silver Palace ↗",
-            "✦ Kết nối Silver Palace Buddy (Kéo lên Bookmark)",
+            "✦ Kết nối Ashley the Assistant (Kéo lên Bookmark)",
             "Kéo nút vàng lên thanh Dấu trang (Ctrl+Shift+B) → đăng nhập trên trang Silver Palace → bấm dấu trang → bấm Lịch sử đổi quà.",
             "Hoặc sao chép Console Script (F12 → Console → Dán → Enter):",
             "Sao chép Script",
@@ -2963,7 +2963,7 @@ fn render_connect_html(
             "Your account is linked, synced with official history, and confirmed via Discord DM.",
             "For Google / Apple / Facebook accounts: sign in on the official Silver Palace portal, then click the 1-touch Bookmarklet or paste Copy as fetch / cURL.",
             "Open Silver Palace Gift Portal ↗",
-            "✦ Connect Silver Palace Buddy (Drag to Bookmarks)",
+            "✦ Connect Ashley the Assistant (Drag to Bookmarks)",
             "Drag the gold pill to your Bookmarks Bar (Ctrl+Shift+B) → sign in on Silver Palace → click the bookmark → open Redemption History.",
             "Or copy Console Script (F12 → Console → Paste → Enter):",
             "Copy Script",
@@ -2984,7 +2984,7 @@ fn render_connect_html(
     let body = format!(
         r#"<main class="wrap-connect">
   <div class="topbar">
-    <div class="brand"><span class="brand-gem">✦</span><span>Silver Palace Buddy</span></div>
+    <div class="brand"><span class="brand-gem">✦</span><span>Ashley the Assistant</span></div>
     <a class="btn btn-slate btn-sm" href="/dashboard">{dash_lbl}</a>
   </div>
 
@@ -3700,7 +3700,7 @@ fn render_connect_html(
 }})();"#
     );
 
-    html_shell(&format!("{title} — Silver Palace Buddy"), locale, &body, &script)
+    html_shell(&format!("{title} — Ashley the Assistant"), locale, &body, &script)
 }
 
 struct DashboardView<'a> {
@@ -4085,7 +4085,7 @@ fn render_dashboard_html(view: &DashboardView<'_>) -> String {
     let body = format!(
         r#"<main class="wrap-dash">
   <div class="topbar">
-    <div class="brand"><span class="brand-gem">✦</span><span>Silver Palace Buddy</span></div>
+    <div class="brand"><span class="brand-gem">✦</span><span>Ashley the Assistant</span></div>
     <div style="display:flex;gap:6px;">
       <a class="btn btn-slate btn-sm" href="/dashboard?lang=vi">VI</a>
       <a class="btn btn-slate btn-sm" href="/dashboard?lang=en">EN</a>
@@ -4191,7 +4191,7 @@ fn render_dashboard_html(view: &DashboardView<'_>) -> String {
 }})();"#
     );
 
-    html_shell(&format!("{title} — Silver Palace Buddy"), locale, &body, &script)
+    html_shell(&format!("{title} — Ashley the Assistant"), locale, &body, &script)
 }
 
 #[cfg(test)]

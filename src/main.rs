@@ -80,16 +80,16 @@ async fn wait_for_shutdown_signal() {
 
     match select(ctrl_c, terminate).await {
         Either::Left(_) => {
-            tracing::info!("SIGINT / Ctrl+C received; stopping Silver Palace Buddy...");
+            tracing::info!("SIGINT / Ctrl+C received; stopping Ashley the Assistant...");
         }
         Either::Right(_) => {
-            tracing::info!("SIGTERM received; stopping Silver Palace Buddy...");
+            tracing::info!("SIGTERM received; stopping Ashley the Assistant...");
         }
     }
 }
 
 fn print_code_check_report(report: &CodeCheckReport) {
-    println!("Silver Palace Buddy v{} — Code Expiry Check", env!("CARGO_PKG_VERSION"));
+    println!("Ashley the Assistant v{} — Code Expiry Check", env!("CARGO_PKG_VERSION"));
     println!("Checked at : {}", report.checked_at.to_rfc3339());
     println!(
         "Summary    : checked={} | kept_active={} | removed={} | skipped={}",
@@ -223,7 +223,7 @@ async fn async_main(check_codes_once: bool) {
         }
     };
     tracing::info!(
-        "Silver Palace Buddy v{} (Rust) HTTP listening on http://{bind_addr} (public={}, mode={}, quorum={}, x_handles={}, code_poll={}s, redeem_poll={}s, expiry_check={}s)",
+        "Ashley the Assistant v{} (Rust) HTTP listening on http://{bind_addr} (public={}, mode={}, quorum={}, x_handles={}, code_poll={}s, redeem_poll={}s, expiry_check={}s)",
         env!("CARGO_PKG_VERSION"),
         settings.public_base_url,
         settings.redeem_mode,
