@@ -960,26 +960,35 @@ pub fn build_keepalive_reminder_embed(url: &str, days: u64, locale: Locale) -> (
     (embed, components)
 }
 
+/// Render a 10-slot Vitality progress bar using Discord Twemoji squares so PC (Windows/macOS/Linux)
+/// and mobile clients render identical heights with zero system-font fallback overlap.
 fn render_vitality_bar(current: u32, cap: u32) -> String {
-    let blocks = 12usize;
+    let blocks = 10usize;
     let filled = ((current.min(cap) as usize) * blocks)
         .checked_div(cap as usize)
         .unwrap_or(blocks);
     let empty = blocks.saturating_sub(filled);
     let pct = (current.min(cap) * 100).checked_div(cap).unwrap_or(100);
-    let mut bar = String::with_capacity(blocks * 3 + 16);
-    bar.push('[');
+    let fill_glyph = if current > cap {
+        '🟪'
+    } else if current >= cap {
+        '🟥'
+    } else if pct >= 85 {
+        '🟨'
+    } else {
+        '🟦'
+    };
+    let mut bar = String::with_capacity(blocks * 4);
     for _ in 0..filled {
-        bar.push('█');
+        bar.push(fill_glyph);
     }
     for _ in 0..empty {
-        bar.push('░');
+        bar.push('⬛');
     }
-    bar.push(']');
     if current > cap {
-        format!("`{bar}` **100%+** (+{})", current - cap)
+        format!("{bar} **100%+** (+{})", current - cap)
     } else {
-        format!("`{bar}` **{pct}%**")
+        format!("{bar} **{pct}%**")
     }
 }
 
@@ -1760,7 +1769,10 @@ mod tests {
         };
         let (en_emb, en_comps) = build_stamina_panel(Some(&tr), Some(&acc), now, Locale::En);
         assert_eq!(en_emb["title"], "⚡ Vitality Tracker — Silver Palace");
-        assert!(en_emb["description"].as_str().unwrap().contains("171 / 240"));
+        let en_desc = en_emb["description"].as_str().unwrap();
+        assert!(en_desc.contains("171 / 240"));
+        assert!(en_desc.contains('🟦') && en_desc.contains('⬛'));
+        assert!(!en_desc.contains('░') && !en_desc.contains('█'));
         assert!(en_emb["footer"]["text"]
             .as_str()
             .unwrap()
