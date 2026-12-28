@@ -437,19 +437,21 @@ async fn async_main(check_codes_once: bool) -> bool {
         None
     };
 
-    // 3d. Lightweight 60-second Vitality / Stamina Alert Tick
+    // 3d. Dynamic exact-second Vitality LIVE card & threshold DM alert loop
     let stamina_engine = engine.clone();
     let mut stamina_shutdown = shutdown_rx.clone();
     let stamina_task = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(60));
-        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
-            let tick_fut = pin!(tick.tick());
+            stamina_engine.run_stamina_alert_check().await;
+            let delay = stamina_engine
+                .store
+                .next_stamina_wake_delay(chrono::Utc::now())
+                .await;
+            let sleep_fut = pin!(tokio::time::sleep(delay));
             let shut_fut = pin!(stamina_shutdown.changed());
-            if matches!(select(tick_fut, shut_fut).await, Either::Right(_)) {
+            if matches!(select(sleep_fut, shut_fut).await, Either::Right(_)) {
                 break;
             }
-            stamina_engine.run_stamina_alert_check().await;
         }
     });
 

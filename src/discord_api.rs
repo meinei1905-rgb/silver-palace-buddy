@@ -326,6 +326,21 @@ impl DiscordRest {
         Err(format!("Edit message HTTP {status}: {text}"))
     }
 
+    pub async fn delete_channel_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+    ) -> Result<(), String> {
+        let url = format!("{DISCORD_API}/channels/{channel_id}/messages/{message_id}");
+        let (status, text) = self
+            .send_json_with_429_retry(Method::DELETE, &url, None, Duration::from_secs(10))
+            .await?;
+        if status.is_success() || status == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        Err(format!("Delete message HTTP {status}: {text}"))
+    }
+
     pub async fn send_channel_message(
         &self,
         channel_id: &str,

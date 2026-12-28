@@ -420,6 +420,27 @@ fn get_resolved_username(payload: &Value, target_user_id: u64) -> String {
     format!("user-{target_user_id}")
 }
 
+fn extract_non_ephemeral_dm_msg(payload: &Value) -> Option<(String, String)> {
+    if payload.get("guild_id").is_some() {
+        return None;
+    }
+    let msg = payload.get("message")?;
+    let flags = msg.get("flags").and_then(Value::as_u64).unwrap_or(0);
+    if (flags & 64) != 0 {
+        return None;
+    }
+    let msg_id = msg.get("id").and_then(Value::as_str)?.trim();
+    let ch_id = payload
+        .get("channel_id")
+        .and_then(Value::as_str)
+        .or_else(|| msg.get("channel_id").and_then(Value::as_str))?
+        .trim();
+    if ch_id.is_empty() || msg_id.is_empty() {
+        return None;
+    }
+    Some((ch_id.to_string(), msg_id.to_string()))
+}
+
 fn is_guild_admin(payload: &Value) -> bool {
     let perms = payload
         .get("member")
@@ -1264,7 +1285,8 @@ impl BotEngine {
         }
     }
 
-    /// Pin or replace a persistent LIVE auto-updating Vitality card in the user's DM.
+    /// Pin or replace the single persistent LIVE auto-updating Vitality card in the user's DM.
+    /// Deletes any previous LIVE card first so a user never ends up with duplicate LIVE cards.
     async fn pin_or_refresh_live_stamina_dm(
         &self,
         user_id: u64,
@@ -1275,6 +1297,13 @@ impl BotEngine {
                 Locale::En => "Set your current Vitality first via `/stamina current:120`.".to_string(),
                 Locale::Vi => "Hãy nhập số Tinh Lực hiện tại trước bằng `/stamina current:120`.".to_string(),
             });
+        };
+        let old_live = match (
+            tracker.live_channel_id.clone(),
+            tracker.live_message_id.clone(),
+        ) {
+            (Some(c), Some(m)) if !c.is_empty() && !m.is_empty() => Some((c, m)),
+            _ => None,
         };
         let now = Utc::now();
         let current = tracker.current_value(now);
@@ -1297,7 +1326,95 @@ impl BotEngine {
                 Some(current),
             )
             .await;
+        if let Some((old_ch, old_msg)) = old_live {
+            if old_msg != msg_id {
+                let disc = self.discord.clone();
+                tokio::spawn(async move {
+                    let _ = disc.delete_channel_message(&old_ch, &old_msg).await;
+                });
+            }
+        }
         Ok((ch_id, msg_id))
+    }
+
+    /// Ensure at most ONE LIVE DM card exists when the user interacts with a stamina button/modal.
+    /// - If clicked on a non-ephemeral DM message (e.g. a Threshold Alert DM), promotes that message
+    ///   to be the sole LIVE DM card and returns any previous LIVE `(channel_id, message_id)` to delete.
+    /// - Returns `(old_live_to_delete, is_live_dm_msg)`.
+    async fn promote_dm_stamina_card_if_needed(
+        &self,
+        user_id: u64,
+        dm_msg: Option<&(String, String)>,
+    ) -> Option<(String, String)> {
+        let (ch_id, msg_id) = dm_msg?;
+        let tracker = self.store.get_stamina(user_id).await?;
+        let now = Utc::now();
+        let current = tracker.current_value(now);
+        let old_live = match (
+            tracker.live_channel_id.clone(),
+            tracker.live_message_id.clone(),
+        ) {
+            (Some(c), Some(m)) if !c.is_empty() && !m.is_empty() && m != *msg_id => Some((c, m)),
+            _ => None,
+        };
+        if tracker.live_message_id.as_deref() != Some(msg_id.as_str())
+            || tracker.live_channel_id.as_deref() != Some(ch_id.as_str())
+        {
+            let _ = self
+                .store
+                .set_stamina_live_message(
+                    user_id,
+                    Some(ch_id.clone()),
+                    Some(msg_id.clone()),
+                    Some(current),
+                )
+                .await;
+        } else {
+            self.store
+                .set_stamina_last_live_value_in_memory(user_id, current)
+                .await;
+        }
+        old_live
+    }
+
+    /// Finish updating a stamina panel interaction: respond immediately, delete any superseded LIVE DM card,
+    /// or sync the existing LIVE DM card in background when edited from an ephemeral panel.
+    async fn finish_stamina_panel_update(
+        &self,
+        id: &str,
+        token: &str,
+        user_id: u64,
+        payload: &Value,
+        fallback_ephemeral_on_err: bool,
+    ) {
+        let dm_msg = extract_non_ephemeral_dm_msg(payload);
+        let old_live_to_delete = self
+            .promote_dm_stamina_card_if_needed(user_id, dm_msg.as_ref())
+            .await;
+        let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
+        if self
+            .discord
+            .update_message_embed(id, token, embed.clone(), comps.clone())
+            .await
+            .is_err()
+            && fallback_ephemeral_on_err
+        {
+            let _ = self
+                .discord
+                .respond_ephemeral_embed(id, token, embed, Some(comps))
+                .await;
+        }
+        if let Some((old_ch, old_msg)) = old_live_to_delete {
+            let disc = self.discord.clone();
+            tokio::spawn(async move {
+                let _ = disc.delete_channel_message(&old_ch, &old_msg).await;
+            });
+        } else if dm_msg.is_none() {
+            let eng = self.clone();
+            tokio::spawn(async move {
+                eng.sync_live_stamina_card(user_id, None).await;
+            });
+        }
     }
 
     /// Synchronize a user's pinned LIVE DM card immediately after an interaction changes their Vitality.
@@ -2932,69 +3049,25 @@ impl BotEngine {
                         let _ = self.discord.show_modal(id, token, modal).await;
                     }
                     "sp_stam:set0" => {
-                        let clicked_msg = payload
-                            .get("message")
-                            .and_then(|m| m.get("id"))
-                            .and_then(Value::as_str)
-                            .map(String::from);
                         let _ = self.store.set_stamina(user_id, 0, None, None).await;
-                        let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
-                        let _ = self
-                            .discord
-                            .update_message_embed(id, token, embed, comps)
+                        self.finish_stamina_panel_update(id, token, user_id, &payload, false)
                             .await;
-                        let eng = self.clone();
-                        tokio::spawn(async move {
-                            eng.sync_live_stamina_card(user_id, clicked_msg.as_deref())
-                                .await;
-                        });
                     }
                     "sp_stam:refresh" => {
-                        let clicked_msg = payload
-                            .get("message")
-                            .and_then(|m| m.get("id"))
-                            .and_then(Value::as_str)
-                            .map(String::from);
-                        let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
-                        let _ = self
-                            .discord
-                            .update_message_embed(id, token, embed, comps)
+                        self.finish_stamina_panel_update(id, token, user_id, &payload, false)
                             .await;
-                        let eng = self.clone();
-                        tokio::spawn(async move {
-                            eng.sync_live_stamina_card(user_id, clicked_msg.as_deref())
-                                .await;
-                        });
                     }
                     "sp_stam:toggle" => {
-                        let clicked_msg = payload
-                            .get("message")
-                            .and_then(|m| m.get("id"))
-                            .and_then(Value::as_str)
-                            .map(String::from);
                         if let Some(tr) = self.store.get_stamina(user_id).await {
                             let _ = self
                                 .store
                                 .update_stamina_prefs(user_id, None, Some(!tr.alert_enabled))
                                 .await;
                         }
-                        let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
-                        let _ = self
-                            .discord
-                            .update_message_embed(id, token, embed, comps)
+                        self.finish_stamina_panel_update(id, token, user_id, &payload, false)
                             .await;
-                        let eng = self.clone();
-                        tokio::spawn(async move {
-                            eng.sync_live_stamina_card(user_id, clicked_msg.as_deref())
-                                .await;
-                        });
                     }
                     "sp_stam:cycle_thresh" => {
-                        let clicked_msg = payload
-                            .get("message")
-                            .and_then(|m| m.get("id"))
-                            .and_then(Value::as_str)
-                            .map(String::from);
                         if let Some(tr) = self.store.get_stamina(user_id).await {
                             let next = next_stamina_threshold(tr.alert_threshold);
                             let _ = self
@@ -3002,16 +3075,8 @@ impl BotEngine {
                                 .update_stamina_prefs(user_id, Some(next), None)
                                 .await;
                         }
-                        let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
-                        let _ = self
-                            .discord
-                            .update_message_embed(id, token, embed, comps)
+                        self.finish_stamina_panel_update(id, token, user_id, &payload, false)
                             .await;
-                        let eng = self.clone();
-                        tokio::spawn(async move {
-                            eng.sync_live_stamina_card(user_id, clicked_msg.as_deref())
-                                .await;
-                        });
                     }
                     "sp_stam:pin_live" => {
                         match self.pin_or_refresh_live_stamina_dm(user_id, us.locale).await {
@@ -3049,24 +3114,11 @@ impl BotEngine {
                     }
                     _ => {
                         if let Some(delta_str) = cid.strip_prefix("sp_stam:adj:") {
-                            let clicked_msg = payload
-                                .get("message")
-                                .and_then(|m| m.get("id"))
-                                .and_then(Value::as_str)
-                                .map(String::from);
                             if let Ok(delta) = delta_str.parse::<i32>() {
                                 let _ = self.store.adjust_stamina(user_id, delta).await;
                             }
-                            let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
-                            let _ = self
-                                .discord
-                                .update_message_embed(id, token, embed, comps)
+                            self.finish_stamina_panel_update(id, token, user_id, &payload, false)
                                 .await;
-                            let eng = self.clone();
-                            tokio::spawn(async move {
-                                eng.sync_live_stamina_card(user_id, clicked_msg.as_deref())
-                                    .await;
-                            });
                         } else if let Some(rest) = cid.strip_prefix("sp_admin:users:") {
                             if !self.settings.is_admin(user_id) {
                                 let _ = self
@@ -3368,28 +3420,8 @@ impl BotEngine {
                             .await;
                         return;
                     }
-                    let modal_msg = payload
-                        .get("message")
-                        .and_then(|m| m.get("id"))
-                        .and_then(Value::as_str)
-                        .map(String::from);
-                    let (embed, comps) = self.render_stamina_panel_for_user(user_id).await;
-                    if self
-                        .discord
-                        .update_message_embed(id, token, embed.clone(), comps.clone())
-                        .await
-                        .is_err()
-                    {
-                        let _ = self
-                            .discord
-                            .respond_ephemeral_embed(id, token, embed, Some(comps))
-                            .await;
-                    }
-                    let eng = self.clone();
-                    tokio::spawn(async move {
-                        eng.sync_live_stamina_card(user_id, modal_msg.as_deref())
-                            .await;
-                    });
+                    self.finish_stamina_panel_update(id, token, user_id, &payload, true)
+                        .await;
                 }
             }
             _ => {}

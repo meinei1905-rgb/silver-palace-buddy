@@ -1380,6 +1380,50 @@ impl Store {
         live.sort_by_key(|t| t.discord_user_id);
         live
     }
+
+    /// Compute the exact sleep duration until the next LIVE Vitality +1 tick or threshold DM alert.
+    /// Clamped to `[500ms, 15s]` with a `+350ms` cushion so LIVE cards flip within `<1s` of each +1 tick
+    /// instead of waiting up to 60s and showing "XX seconds ago".
+    pub async fn next_stamina_wake_delay(&self, now: DateTime<Utc>) -> std::time::Duration {
+        let guard = self.inner.read().await;
+        let mut min_ms: Option<i64> = None;
+
+        for t in guard.stamina_trackers.values() {
+            if guard.blocked_users.contains(&t.discord_user_id) {
+                continue;
+            }
+            let live = t.has_live_card();
+            if live && t.last_live_value != Some(t.current_value(now)) {
+                return std::time::Duration::from_millis(500);
+            }
+            if t.should_alert(now) {
+                return std::time::Duration::from_millis(500);
+            }
+            if live {
+                if let Some(next_ts) = t.next_point_at(now) {
+                    let rem = next_ts.signed_duration_since(now).num_milliseconds().max(0);
+                    min_ms = Some(min_ms.map_or(rem, |cur| cur.min(rem)));
+                }
+            }
+            if t.alert_enabled && t.last_alerted_for_sync_at != Some(t.synced_at) {
+                if let Some(target_ts) = t.target_at(t.alert_threshold, now) {
+                    let rem = target_ts
+                        .signed_duration_since(now)
+                        .num_milliseconds()
+                        .max(0);
+                    min_ms = Some(min_ms.map_or(rem, |cur| cur.min(rem)));
+                }
+            }
+        }
+
+        match min_ms {
+            Some(rem_ms) => {
+                let wake_ms = (rem_ms + 350).clamp(500, 15_000) as u64;
+                std::time::Duration::from_millis(wake_ms)
+            }
+            None => std::time::Duration::from_secs(15),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2158,6 +2202,23 @@ mod tests {
             assert_eq!(
                 store.get_stamina(8008).await.unwrap().last_live_value,
                 Some(120)
+            );
+
+            // Dynamic wake delay: capped at 15s when far from next tick, exact +350ms when within 15s, 500ms when due.
+            let live_synced = store.get_stamina(8008).await.unwrap().synced_at;
+            assert_eq!(
+                store.next_stamina_wake_delay(live_synced).await,
+                std::time::Duration::from_secs(15)
+            );
+            let five_secs_before = live_synced + Duration::seconds(355);
+            assert_eq!(
+                store.next_stamina_wake_delay(five_secs_before).await,
+                std::time::Duration::from_millis(5350)
+            );
+            let past_tick = live_synced + Duration::seconds(361);
+            assert_eq!(
+                store.next_stamina_wake_delay(past_tick).await,
+                std::time::Duration::from_millis(500)
             );
 
             store.block_user(8008).await.unwrap();
